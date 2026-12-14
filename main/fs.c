@@ -57,6 +57,19 @@ bool fs_init(void) {
             "BEEP 660, 80\n";
         fs_write("art.bas", art, strlen(art));
     }
+    if (stat("/fs/volt.s3app", &st) != 0) {
+        const char *volt =
+            "#NAME: VoltMeter IO4\n"
+            "CLS 0\n"
+            "TEXT 6, 8, \"IO4 Live mV:\", 5\n"
+            "TEXT 6, 22, A, 6\n"
+            "LET W = A / 24\n"
+            "RECT 6, 40, 140, 14, 1\n"
+            "RECT 7, 41, W, 12, 3\n"
+            "TEXT 6, 68, \"Uptime s:\", 7\n"
+            "TEXT 6, 80, T, 1\n";
+        fs_write("volt.s3app", volt, strlen(volt));
+    }
     return true;
 }
 

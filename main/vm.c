@@ -1,9 +1,12 @@
 #include "vm.h"
 #include "gfx.h"
 #include "font.h"
+#include "fs.h"
+#include "sensors.h"
 #include "vdisp.h"
 #include "driver/gpio.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -15,6 +18,12 @@
 static int s_vars[26];
 static uint16_t *s_vm_fb = NULL;
 static bool s_vm_used_gfx = false;
+
+// Active .s3app package state
+static char s_pkg_src[1024];
+static char s_pkg_title[24] = "AppPkg";
+static bool s_pkg_running = false;
+static uint64_t s_pkg_last_ms = 0;
 
 static const uint16_t s_pal[8] = {
     COL_BLACK, COL_WHITE, COL_RED, COL_GREEN,
@@ -54,6 +63,16 @@ static void vm_line(int x0, int y0, int x1, int y1, uint16_t col) {
     }
 }
 
+static void vm_text(int x, int y, const char *str, uint16_t col) {
+    while (*str) {
+        const uint8_t *g = font_get_glyph(*str++);
+        for (int c = 0; c < 5; c++)
+            for (int r = 0; r < 7; r++)
+                if (g[c] & (1 << r)) vm_px(x + c, y + r, col);
+        x += 6;
+    }
+}
+
 static const char *skip_ws(const char *p) {
     while (*p == ' ' || *p == '\t') p++;
     return p;
@@ -69,7 +88,7 @@ static int eval_val(const char **pp) {
         val = (int)strtol(p, (char **)&p, 10);
     }
     p = skip_ws(p);
-    while (*p == '+' || *p == '-' || *p == '*') {
+    while (*p == '+' || *p == '-' || *p == '*' || *p == '/') {
         char op = *p++;
         p = skip_ws(p);
         int rhs = 0;
@@ -82,6 +101,7 @@ static int eval_val(const char **pp) {
         if (op == '+') val += rhs;
         else if (op == '-') val -= rhs;
         else if (op == '*') val *= rhs;
+        else if (op == '/') val = rhs ? (val / rhs) : 0;
         p = skip_ws(p);
     }
     if (*p == ',') p++;
@@ -89,7 +109,7 @@ static int eval_val(const char **pp) {
     return val;
 }
 
-void vm_run_script(const char *src, vm_out_fn out) {
+static void vm_exec_internal(const char *src, vm_out_fn out, bool reset_vars) {
     char lines[VM_MAX_LINES][VM_LINE_LEN];
     int nlines = 0;
     const char *p = src;
@@ -105,7 +125,7 @@ void vm_run_script(const char *src, vm_out_fn out) {
         if (*p == '\n') p++;
     }
 
-    memset(s_vars, 0, sizeof(s_vars));
+    if (reset_vars) memset(s_vars, 0, sizeof(s_vars));
     s_vm_used_gfx = false;
     int for_var[8], for_end[8], for_line[8];
     int sp = 0, steps = 0;
@@ -114,7 +134,7 @@ void vm_run_script(const char *src, vm_out_fn out) {
         const char *s = skip_ws(lines[pc]);
         if (*s == '\0' || *s == '#') continue;
 
-        if (strncasecmp(s, "PRINT ", 6) == 0) {
+        if (strncasecmp(s, "PRINT ", 6) == 0 && out) {
             s = skip_ws(s + 6);
             if (*s == '"') {
                 s++;
@@ -179,6 +199,22 @@ void vm_run_script(const char *src, vm_out_fn out) {
             int x0 = eval_val(&s), y0 = eval_val(&s), x1 = eval_val(&s), y1 = eval_val(&s), c = eval_val(&s) & 7;
             vm_line(x0, y0, x1, y1, s_pal[c]);
             s_vm_used_gfx = true;
+        } else if (strncasecmp(s, "TEXT ", 5) == 0) {
+            s += 5;
+            int x = eval_val(&s), y = eval_val(&s);
+            s = skip_ws(s);
+            char buf[32] = "";
+            if (*s == '"') {
+                s++; int i = 0;
+                while (*s && *s != '"' && i < 31) buf[i++] = *s++;
+                if (*s == '"') s++;
+                if (*skip_ws(s) == ',') s = skip_ws(s) + 1;
+            } else {
+                snprintf(buf, sizeof(buf), "%d", eval_val(&s));
+            }
+            int c = (*skip_ws(s)) ? (eval_val(&s) & 7) : 1;
+            vm_text(x, y, buf, s_pal[c]);
+            s_vm_used_gfx = true;
         } else if (strncasecmp(s, "BEEP ", 5) == 0) {
             s += 5;
             int f = eval_val(&s), d = eval_val(&s);
@@ -190,4 +226,56 @@ void vm_run_script(const char *src, vm_out_fn out) {
             gpio_set_level(pin, val ? 1 : 0);
         }
     }
+}
+
+void vm_run_script(const char *src, vm_out_fn out) {
+    s_pkg_running = false;
+    vm_exec_internal(src, out, true);
+}
+
+bool vm_load_pkg(const char *filename, vm_out_fn out) {
+    if (fs_read(filename, s_pkg_src, sizeof(s_pkg_src)) < 0) return false;
+    snprintf(s_pkg_title, sizeof(s_pkg_title), "%.18s", filename);
+    if (strncmp(s_pkg_src, "#NAME:", 6) == 0) {
+        const char *ns = skip_ws(s_pkg_src + 6);
+        int i = 0;
+        while (ns[i] && ns[i] != '\n' && ns[i] != '\r' && i < 18) { s_pkg_title[i] = ns[i]; i++; }
+        s_pkg_title[i] = '\0';
+    }
+    memset(s_vars, 0, sizeof(s_vars));
+    s_vars['M' - 'A'] = 80;
+    s_vars['N' - 'A'] = 56;
+    s_pkg_running = true;
+    s_pkg_last_ms = 0;
+    vm_pkg_tick();
+    if (out) out(s_pkg_title);
+    return true;
+}
+
+const char *vm_pkg_name(void) { return s_pkg_title; }
+bool vm_pkg_active(void) { return s_pkg_running; }
+void vm_pkg_close(void) { s_pkg_running = false; }
+
+void vm_pkg_click(int x, int y) {
+    s_vars['M' - 'A'] = x;
+    s_vars['N' - 'A'] = y;
+    s_pkg_last_ms = 0;
+}
+
+void vm_pkg_key(uint8_t ch) {
+    s_vars['K' - 'A'] = (int)ch;
+    s_pkg_last_ms = 0;
+}
+
+bool vm_pkg_tick(void) {
+    if (!s_pkg_running) return false;
+    uint64_t now = (uint64_t)(esp_timer_get_time() / 1000ULL);
+    if (now - s_pkg_last_ms < 200) return false;
+    s_pkg_last_ms = now;
+
+    uint16_t mvs[6]; sensors_read_adc_mv(mvs);
+    s_vars['A' - 'A'] = mvs[2]; // GPIO4 mV
+    s_vars['T' - 'A'] = (int)(now / 1000ULL);
+    vm_exec_internal(s_pkg_src, NULL, false);
+    return true;
 }

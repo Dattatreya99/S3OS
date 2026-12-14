@@ -1,0 +1,43 @@
+menu "S3OS Display & Input HAL"
+
+    choice S3OS_DISP_BACKEND
+        prompt "Display Backend"
+        default S3OS_DISP_VDISP
+
+        config S3OS_DISP_VDISP
+            bool "Virtual USB Display (vdisp over COM port)"
+
+        config S3OS_DISP_ST7789
+            bool "Physical SPI TFT (ST7789 via esp_lcd + DMA)"
+    endchoice
+
+    config S3OS_LCD_MOSI
+        int "LCD SPI MOSI GPIO"
+        default 11
+        depends on S3OS_DISP_ST7789
+
+    config S3OS_LCD_SCLK
+        int "LCD SPI SCLK GPIO"
+        default 12
+        depends on S3OS_DISP_ST7789
+
+    config S3OS_LCD_CS
+        int "LCD CS GPIO"
+        default 10
+        depends on S3OS_DISP_ST7789
+
+    config S3OS_LCD_DC
+        int "LCD DC GPIO"
+        default 13
+        depends on S3OS_DISP_ST7789
+
+    config S3OS_LCD_RST
+        int "LCD RST GPIO"
+        default 14
+        depends on S3OS_DISP_ST7789
+
+    config S3OS_INPUT_I2C_TOUCH
+        bool "Enable I2C Touch Controller (FT6236/CST816)"
+        default n
+
+endmenu

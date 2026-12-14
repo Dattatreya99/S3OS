@@ -1,6 +1,8 @@
 #include "wm.h"
 #include "gfx.h"
+#include "hal_disp.h"
 #include "vdisp.h"
+#include "vm.h"
 #include "apps.h"
 #include "apps_extra.h"
 #include "hw_extras.h"
@@ -613,6 +615,16 @@ void wm_tick(void) {
         ev.c = 0;
         wm_handle_input(&ev);
     }
+    uint8_t wk = 0;
+    if (web_srv_pop_key(&wk)) {
+        input_event_t ev = { .type = INPUT_KEY, .a = (int16_t)wk, .b = 0, .c = 1 };
+        wm_handle_input(&ev);
+    }
+    char rname[24];
+    if (web_srv_pop_run(rname, sizeof(rname))) {
+        if (vm_load_pkg(rname, NULL)) open_or_focus_app(APP_VMGFX);
+    }
+    if (top >= 0 && s_wins[top].id == APP_VMGFX && vm_pkg_tick()) s_needs_redraw = true;
     if (top >= 0 && s_wins[top].id == APP_SNAKE && apps_tick()) s_needs_redraw = true;
     if (apps_extra_tick(top >= 0 ? s_wins[top].id : -1)) s_needs_redraw = true;
     if (now - s_last_tick_ms >= 1000) { s_last_tick_ms = now; s_needs_redraw = true; }
@@ -625,11 +637,11 @@ void wm_render_if_needed(void) {
         else if (s_locked) render_lock_screen();
         else if (s_screensaver) apps_screensaver_draw();
         else render_desktop();
-        vdisp_flush();
+        hal_disp_flush();
     } else if (s_cursor_dirty && !s_screensaver && !s_sleeping) {
         s_cursor_dirty = false;
         restore_cursor_bg();
         save_and_draw_cursor(s_mx, s_my);
-        vdisp_flush();
+        hal_disp_flush();
     }
 }

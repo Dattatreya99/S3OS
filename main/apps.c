@@ -248,6 +248,10 @@ static void mines_reveal(int r, int c) {
 }
 
 static void run_vm_file(const char *name) {
+    if (strstr(name, ".s3app")) {
+        if (vm_load_pkg(name, term_print) && s_open_cb) s_open_cb(APP_VMGFX);
+        return;
+    }
     char buf[512];
     if (fs_read(name, buf, sizeof(buf)) < 0) {
         term_print("script not found");
@@ -579,16 +583,7 @@ void apps_draw(app_id_t id, int cx, int cy, int cw, int ch) {
         gfx_fill_rect(cx + cw - 36, cy + 2, 32, 10, COL_CLOSE_BTN);
         gfx_text(cx + cw - 33, cy + 4, "CLR", COL_WHITE, 0, true);
         if (s_sketch_buf) {
-            uint16_t *fb = gfx_framebuffer();
-            int ox = cx + 4, oy = cy + 15;
-            for (int py = 0; py < SKETCH_H; py++) {
-                if (oy + py < 0 || oy + py >= SCREEN_H) continue;
-                for (int px = 0; px < SKETCH_W; px++) {
-                    if (ox + px < 0 || ox + px >= SCREEN_W) continue;
-                    fb[(oy + py) * SCREEN_W + (ox + px)] = s_sketch_buf[py * SKETCH_W + px];
-                }
-            }
-            gfx_mark_dirty(ox, oy, SKETCH_W, SKETCH_H);
+            gfx_blit_rgb565(cx + 4, cy + 15, SKETCH_W, SKETCH_H, s_sketch_buf);
         }
     } else if (id == APP_SETTINGS) {
         static const char *tnames[THEME_COUNT] = { "Dark Tech", "Retro 95", "Matrix", "Amber CRT" };
@@ -617,16 +612,7 @@ void apps_draw(app_id_t id, int cx, int cy, int cw, int ch) {
     } else if (id == APP_VMGFX) {
         uint16_t *vfb = vm_canvas();
         if (vfb) {
-            uint16_t *fb = gfx_framebuffer();
-            int ox = cx + 2, oy = cy + 2;
-            for (int py = 0; py < VM_GFX_H; py++) {
-                if (oy + py < 0 || oy + py >= SCREEN_H) continue;
-                for (int px = 0; px < VM_GFX_W; px++) {
-                    if (ox + px < 0 || ox + px >= SCREEN_W) continue;
-                    fb[(oy + py) * SCREEN_W + (ox + px)] = vfb[py * VM_GFX_W + px];
-                }
-            }
-            gfx_mark_dirty(ox, oy, VM_GFX_W, VM_GFX_H);
+            gfx_blit_rgb565(cx + 2, cy + 2, VM_GFX_W, VM_GFX_H, vfb);
         }
     } else if (id == APP_BROWSER) {
         gfx_fill_rect(cx + 2, cy + 2, cw - 34, 12, RGB565(14, 18, 24));
@@ -848,6 +834,11 @@ bool apps_click(app_id_t id, int cx, int cy, int cw, int ch, int mx, int my, boo
             else if (mx >= cx + 58 && mx < cx + 112) { s_dev_ble_mode = true; ble_scan_start(); vdisp_beep(820, 35); }
             else if (mx >= cx + 114 && mx < cx + 168) { s_i2c_pair = (s_i2c_pair + 1) % 3; }
         }
+    } else if (id == APP_VMGFX) {
+        vm_pkg_click(mx - (cx + 2), my - (cy + 2));
+    } else if (id == APP_VMGFX) {
+        vm_pkg_key(ch);
+        return true;
     }
     return false;
 }
@@ -917,6 +908,9 @@ bool apps_key(app_id_t id, uint8_t ch) {
         } else if (ch >= 0x20 && ch <= 0x7E && s_br_url_len < (int)sizeof(s_br_url) - 1) {
             s_br_url[s_br_url_len++] = (char)ch; s_br_url[s_br_url_len] = '\0'; return true;
         }
+    } else if (id == APP_VMGFX) {
+        vm_pkg_key(ch);
+        return true;
     }
     return false;
 }

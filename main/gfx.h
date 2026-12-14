@@ -4,11 +4,10 @@
 
 #define SCREEN_W 320
 #define SCREEN_H 240
+#define GFX_MAX_DIRTY 8
 
-// RGB565 color helper
 #define RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
 
-// Common UI palette
 #define COL_BLACK       RGB565(0, 0, 0)
 #define COL_WHITE       RGB565(255, 255, 255)
 #define COL_BG          RGB565(18, 28, 46)
@@ -28,11 +27,18 @@
 #define COL_RED         RGB565(235, 80, 80)
 #define COL_CYAN        RGB565(70, 210, 230)
 
+typedef struct {
+    int16_t x, y, w, h;
+} gfx_rect_t;
+
 bool gfx_init(void);
 uint16_t *gfx_framebuffer(void);
 
+// Multi-dirty-rectangle tracking
 void gfx_mark_dirty(int x, int y, int w, int h);
 void gfx_mark_all_dirty(void);
+int  gfx_dirty_count(void);
+bool gfx_get_dirty_at(int idx, int *x, int *y, int *w, int *h);
 bool gfx_get_dirty(int *x, int *y, int *w, int *h);
 void gfx_clear_dirty(void);
 
@@ -41,6 +47,8 @@ void gfx_reset_clip(void);
 
 void gfx_pixel(int x, int y, uint16_t color);
 void gfx_fill_rect(int x, int y, int w, int h, uint16_t color);
+void gfx_blit_rgb565(int x, int y, int w, int h, const uint16_t *src);
+void gfx_blit_sprite(int x, int y, int w, int h, const uint16_t *src, uint16_t transparent_col);
 void gfx_draw_rect(int x, int y, int w, int h, uint16_t color);
 void gfx_hline(int x, int y, int w, uint16_t color);
 void gfx_vline(int x, int y, int h, uint16_t color);

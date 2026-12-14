@@ -110,33 +110,35 @@ static size_t rle_encode_rect(int x, int y, int w, int h, uint8_t *out) {
 
 void vdisp_flush(void) {
     if (!s_host_connected) return;
-    int x, y, w, h;
-    if (!gfx_get_dirty(&x, &y, &w, &h)) return;
+    int cnt = gfx_dirty_count();
+    if (cnt == 0) return;
 
-    // Header: [0xAA, 0x55, CMD_RECT_RLE, x(u16), y(u16), w(u16), h(u16), len(u32)] = 15 bytes
-    size_t rle_len = rle_encode_rect(x, y, w, h, s_tx_buf + 15);
-    s_tx_buf[0] = PROTO_MAGIC_0;
-    s_tx_buf[1] = PROTO_MAGIC_1;
-    s_tx_buf[2] = CMD_RECT_RLE;
-    s_tx_buf[3] = (uint8_t)(x & 0xFF);
-    s_tx_buf[4] = (uint8_t)(x >> 8);
-    s_tx_buf[5] = (uint8_t)(y & 0xFF);
-    s_tx_buf[6] = (uint8_t)(y >> 8);
-    s_tx_buf[7] = (uint8_t)(w & 0xFF);
-    s_tx_buf[8] = (uint8_t)(w >> 8);
-    s_tx_buf[9] = (uint8_t)(h & 0xFF);
-    s_tx_buf[10] = (uint8_t)(h >> 8);
-    s_tx_buf[11] = (uint8_t)(rle_len & 0xFF);
-    s_tx_buf[12] = (uint8_t)((rle_len >> 8) & 0xFF);
-    s_tx_buf[13] = (uint8_t)((rle_len >> 16) & 0xFF);
-    s_tx_buf[14] = (uint8_t)((rle_len >> 24) & 0xFF);
-    // 2-byte end marker for strict frame validation
-    s_tx_buf[15 + rle_len] = 0x55;
-    s_tx_buf[16 + rle_len] = 0xAA;
+    for (int i = 0; i < cnt; i++) {
+        int x, y, w, h;
+        if (!gfx_get_dirty_at(i, &x, &y, &w, &h)) continue;
+        size_t rle_len = rle_encode_rect(x, y, w, h, s_tx_buf + 15);
+        s_tx_buf[0] = PROTO_MAGIC_0;
+        s_tx_buf[1] = PROTO_MAGIC_1;
+        s_tx_buf[2] = CMD_RECT_RLE;
+        s_tx_buf[3] = (uint8_t)(x & 0xFF);
+        s_tx_buf[4] = (uint8_t)(x >> 8);
+        s_tx_buf[5] = (uint8_t)(y & 0xFF);
+        s_tx_buf[6] = (uint8_t)(y >> 8);
+        s_tx_buf[7] = (uint8_t)(w & 0xFF);
+        s_tx_buf[8] = (uint8_t)(w >> 8);
+        s_tx_buf[9] = (uint8_t)(h & 0xFF);
+        s_tx_buf[10] = (uint8_t)(h >> 8);
+        s_tx_buf[11] = (uint8_t)(rle_len & 0xFF);
+        s_tx_buf[12] = (uint8_t)((rle_len >> 8) & 0xFF);
+        s_tx_buf[13] = (uint8_t)((rle_len >> 16) & 0xFF);
+        s_tx_buf[14] = (uint8_t)((rle_len >> 24) & 0xFF);
+        s_tx_buf[15 + rle_len] = 0x55;
+        s_tx_buf[16 + rle_len] = 0xAA;
 
-    if (write_all(s_tx_buf, 17 + rle_len)) {
-        s_frames_sent++;
-        s_bytes_sent += (uint32_t)(17 + rle_len);
+        if (write_all(s_tx_buf, 17 + rle_len)) {
+            s_frames_sent++;
+            s_bytes_sent += (uint32_t)(17 + rle_len);
+        }
     }
     gfx_clear_dirty();
 }

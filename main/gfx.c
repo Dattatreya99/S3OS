@@ -5,13 +5,14 @@
 #include <stdlib.h>
 
 static uint16_t *s_fb = NULL;
-static int s_dirty_x0 = 0, s_dirty_y0 = 0, s_dirty_x1 = -1, s_dirty_y1 = -1;
+static gfx_rect_t s_dirty[GFX_MAX_DIRTY];
+static int s_dirty_cnt = 0;
 static int s_clip_x0 = 0, s_clip_y0 = 0, s_clip_x1 = SCREEN_W - 1, s_clip_y1 = SCREEN_H - 1;
 
 bool gfx_init(void) {
-    // Prefer internal DMA-capable SRAM for fastest pixel access; fall back to PSRAM
+    // Allocate DMA-capable internal SRAM framebuffer for hardware-accelerated SPI/LCD & fast blitting
     size_t sz = SCREEN_W * SCREEN_H * sizeof(uint16_t);
-    s_fb = heap_caps_malloc(sz, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_fb = heap_caps_malloc(sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     if (!s_fb) {
         s_fb = heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
@@ -34,35 +35,72 @@ void gfx_mark_dirty(int x, int y, int w, int h) {
     if (x1 >= SCREEN_W) x1 = SCREEN_W - 1;
     if (y1 >= SCREEN_H) y1 = SCREEN_H - 1;
     if (x0 > x1 || y0 > y1) return;
+    int cw = x1 - x0 + 1;
+    int ch = y1 - y0 + 1;
 
-    if (s_dirty_x1 < s_dirty_x0) {
-        s_dirty_x0 = x0; s_dirty_y0 = y0;
-        s_dirty_x1 = x1; s_dirty_y1 = y1;
+    // Coalesce if overlapping or adjacent to an existing dirty rect
+    for (int i = 0; i < s_dirty_cnt; i++) {
+        gfx_rect_t *r = &s_dirty[i];
+        int rx1 = r->x + r->w - 1, ry1 = r->y + r->h - 1;
+        if (!(x1 + 2 < r->x || x0 - 2 > rx1 || y1 + 2 < r->y || y0 - 2 > ry1)) {
+            int nx0 = x0 < r->x ? x0 : r->x;
+            int ny0 = y0 < r->y ? y0 : r->y;
+            int nx1 = x1 > rx1 ? x1 : rx1;
+            int ny1 = y1 > ry1 ? y1 : ry1;
+            r->x = (int16_t)nx0; r->y = (int16_t)ny0;
+            r->w = (int16_t)(nx1 - nx0 + 1);
+            r->h = (int16_t)(ny1 - ny0 + 1);
+            return;
+        }
+    }
+
+    if (s_dirty_cnt < GFX_MAX_DIRTY) {
+        s_dirty[s_dirty_cnt++] = (gfx_rect_t){ (int16_t)x0, (int16_t)y0, (int16_t)cw, (int16_t)ch };
     } else {
-        if (x0 < s_dirty_x0) s_dirty_x0 = x0;
-        if (y0 < s_dirty_y0) s_dirty_y0 = y0;
-        if (x1 > s_dirty_x1) s_dirty_x1 = x1;
-        if (y1 > s_dirty_y1) s_dirty_y1 = y1;
+        // Merge into rect 0 bounding box when table is full
+        gfx_rect_t *r = &s_dirty[0];
+        int nx0 = x0 < r->x ? x0 : r->x;
+        int ny0 = y0 < r->y ? y0 : r->y;
+        int nx1 = x1 > (r->x + r->w - 1) ? x1 : (r->x + r->w - 1);
+        int ny1 = y1 > (r->y + r->h - 1) ? y1 : (r->y + r->h - 1);
+        r->x = (int16_t)nx0; r->y = (int16_t)ny0;
+        r->w = (int16_t)(nx1 - nx0 + 1);
+        r->h = (int16_t)(ny1 - ny0 + 1);
     }
 }
 
 void gfx_mark_all_dirty(void) {
-    s_dirty_x0 = 0; s_dirty_y0 = 0;
-    s_dirty_x1 = SCREEN_W - 1; s_dirty_y1 = SCREEN_H - 1;
+    s_dirty_cnt = 1;
+    s_dirty[0] = (gfx_rect_t){ 0, 0, SCREEN_W, SCREEN_H };
+}
+
+int gfx_dirty_count(void) { return s_dirty_cnt; }
+
+bool gfx_get_dirty_at(int idx, int *x, int *y, int *w, int *h) {
+    if (idx < 0 || idx >= s_dirty_cnt) return false;
+    *x = s_dirty[idx].x;
+    *y = s_dirty[idx].y;
+    *w = s_dirty[idx].w;
+    *h = s_dirty[idx].h;
+    return true;
 }
 
 bool gfx_get_dirty(int *x, int *y, int *w, int *h) {
-    if (s_dirty_x1 < s_dirty_x0 || s_dirty_y1 < s_dirty_y0) return false;
-    *x = s_dirty_x0;
-    *y = s_dirty_y0;
-    *w = s_dirty_x1 - s_dirty_x0 + 1;
-    *h = s_dirty_y1 - s_dirty_y0 + 1;
+    if (s_dirty_cnt == 0) return false;
+    int x0 = s_dirty[0].x, y0 = s_dirty[0].y;
+    int x1 = x0 + s_dirty[0].w - 1, y1 = y0 + s_dirty[0].h - 1;
+    for (int i = 1; i < s_dirty_cnt; i++) {
+        if (s_dirty[i].x < x0) x0 = s_dirty[i].x;
+        if (s_dirty[i].y < y0) y0 = s_dirty[i].y;
+        if (s_dirty[i].x + s_dirty[i].w - 1 > x1) x1 = s_dirty[i].x + s_dirty[i].w - 1;
+        if (s_dirty[i].y + s_dirty[i].h - 1 > y1) y1 = s_dirty[i].y + s_dirty[i].h - 1;
+    }
+    *x = x0; *y = y0; *w = x1 - x0 + 1; *h = y1 - y0 + 1;
     return true;
 }
 
 void gfx_clear_dirty(void) {
-    s_dirty_x0 = 0; s_dirty_y0 = 0;
-    s_dirty_x1 = -1; s_dirty_y1 = -1;
+    s_dirty_cnt = 0;
 }
 
 void gfx_set_clip(int x, int y, int w, int h) {
@@ -92,13 +130,57 @@ void gfx_fill_rect(int x, int y, int w, int h, uint16_t color) {
     if (x0 > x1 || y0 > y1) return;
 
     int cw = x1 - x0 + 1;
+    uint32_t c32 = ((uint32_t)color << 16) | color;
     for (int py = y0; py <= y1; py++) {
         uint16_t *row = &s_fb[py * SCREEN_W + x0];
-        for (int px = 0; px < cw; px++) {
-            row[px] = color;
+        int px = 0;
+        if (((uintptr_t)row & 3) && px < cw) {
+            row[px++] = color;
         }
+        while (px + 1 < cw) {
+            *(uint32_t *)(row + px) = c32;
+            px += 2;
+        }
+        if (px < cw) row[px] = color;
     }
     gfx_mark_dirty(x0, y0, cw, y1 - y0 + 1);
+}
+
+void gfx_blit_rgb565(int x, int y, int w, int h, const uint16_t *src) {
+    if (!src || w <= 0 || h <= 0) return;
+    int x0 = x < s_clip_x0 ? s_clip_x0 : x;
+    int y0 = y < s_clip_y0 ? s_clip_y0 : y;
+    int x1 = (x + w - 1) > s_clip_x1 ? s_clip_x1 : (x + w - 1);
+    int y1 = (y + h - 1) > s_clip_y1 ? s_clip_y1 : (y + h - 1);
+    if (x0 > x1 || y0 > y1) return;
+
+    int cw = x1 - x0 + 1;
+    for (int py = y0; py <= y1; py++) {
+        memcpy(&s_fb[py * SCREEN_W + x0],
+               &src[(py - y) * w + (x0 - x)],
+               (size_t)cw * sizeof(uint16_t));
+    }
+    gfx_mark_dirty(x0, y0, cw, y1 - y0 + 1);
+}
+
+void gfx_blit_sprite(int x, int y, int w, int h, const uint16_t *src, uint16_t transparent_col) {
+    if (!src || w <= 0 || h <= 0) return;
+    int x0 = x < s_clip_x0 ? s_clip_x0 : x;
+    int y0 = y < s_clip_y0 ? s_clip_y0 : y;
+    int x1 = (x + w - 1) > s_clip_x1 ? s_clip_x1 : (x + w - 1);
+    int y1 = (y + h - 1) > s_clip_y1 ? s_clip_y1 : (y + h - 1);
+    if (x0 > x1 || y0 > y1) return;
+
+    for (int py = y0; py <= y1; py++) {
+        const uint16_t *srow = &src[(py - y) * w + (x0 - x)];
+        uint16_t *drow = &s_fb[py * SCREEN_W + x0];
+        int cw = x1 - x0 + 1;
+        for (int px = 0; px < cw; px++) {
+            uint16_t c = srow[px];
+            if (c != transparent_col) drow[px] = c;
+        }
+    }
+    gfx_mark_dirty(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
 }
 
 void gfx_hline(int x, int y, int w, uint16_t color) {
