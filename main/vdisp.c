@@ -1,0 +1,327 @@
+#include "vdisp.h"
+#include "gfx.h"
+#include "fs.h"
+#include "theme.h"
+#include "driver/usb_serial_jtag.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include <string.h>
+
+#define PROTO_MAGIC_0 0xAA
+#define PROTO_MAGIC_1 0x55
+#define CMD_RECT_RLE  0x01
+#define CMD_BEEP      0x02
+#define CMD_HTTP_REQ  0x03
+#define CMD_FILE_PULL 0x04
+
+// Worst-case RLE buffer for full 320x240 frame
+static uint8_t *s_tx_buf = NULL;
+static size_t s_tx_cap = 0;
+static uint32_t s_frames_sent = 0;
+static uint32_t s_bytes_sent = 0;
+static bool s_host_connected = false;
+
+// Incoming packet state machine
+static uint8_t s_rx_pkt[9];
+static int s_rx_pos = 0;
+
+bool vdisp_init(void) {
+    usb_serial_jtag_driver_config_t cfg = {
+        .rx_buffer_size = 1024,
+        .tx_buffer_size = 4096,
+    };
+    if (usb_serial_jtag_driver_install(&cfg) != ESP_OK) {
+        return false;
+    }
+
+    s_tx_cap = SCREEN_W * SCREEN_H * 2 + (SCREEN_W * SCREEN_H) / 64 + 64;
+    s_tx_buf = heap_caps_malloc(s_tx_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_tx_buf) {
+        s_tx_buf = heap_caps_malloc(s_tx_cap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    return s_tx_buf != NULL;
+}
+
+static bool write_all(const uint8_t *data, size_t len) {
+    size_t off = 0;
+    int retries = 0;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > 1024) chunk = 1024;
+        int written = usb_serial_jtag_write_bytes(data + off, chunk, pdMS_TO_TICKS(25));
+        if (written > 0) {
+            off += (size_t)written;
+            retries = 0;
+        } else {
+            if (++retries > 20) {
+                s_host_connected = false;
+                return false; // Host disconnected
+            }
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+    }
+    return true;
+}
+
+static inline uint16_t rect_px(const uint16_t *fb, int x, int y, int w, int i) {
+    return fb[(y + (i / w)) * SCREEN_W + (x + (i % w))];
+}
+
+static size_t rle_encode_rect(int x, int y, int w, int h, uint8_t *out) {
+    const uint16_t *fb = gfx_framebuffer();
+    size_t op = 0;
+
+    // Flatten rect pixels on the fly with PackBits-style RGB565 RLE
+    int total = w * h;
+    int idx = 0;
+
+    while (idx < total) {
+        uint16_t c0 = rect_px(fb, x, y, w, idx);
+        // Check for repeat run (>= 2 identical pixels)
+        int run = 1;
+        while (idx + run < total && run < 129 && rect_px(fb, x, y, w, idx + run) == c0) {
+            run++;
+        }
+        if (run >= 2) {
+            out[op++] = (uint8_t)(128 + (run - 2)); // 128..255 => 2..129 repeats
+            out[op++] = (uint8_t)(c0 & 0xFF);
+            out[op++] = (uint8_t)(c0 >> 8);
+            idx += run;
+        } else {
+            // Literal run (up to 128 pixels)
+            size_t hdr_pos = op++;
+            int lit = 0;
+            while (idx + lit < total && lit < 128) {
+                uint16_t cur = rect_px(fb, x, y, w, idx + lit);
+                if (lit > 0 && idx + lit + 1 < total && rect_px(fb, x, y, w, idx + lit + 1) == cur) {
+                    break; // Stop before a repeat run
+                }
+                out[op++] = (uint8_t)(cur & 0xFF);
+                out[op++] = (uint8_t)(cur >> 8);
+                lit++;
+            }
+            out[hdr_pos] = (uint8_t)(lit - 1); // 0..127 => 1..128 literals
+            idx += lit;
+        }
+    }
+    return op;
+}
+
+void vdisp_flush(void) {
+    if (!s_host_connected) return;
+    int x, y, w, h;
+    if (!gfx_get_dirty(&x, &y, &w, &h)) return;
+
+    // Header: [0xAA, 0x55, CMD_RECT_RLE, x(u16), y(u16), w(u16), h(u16), len(u32)] = 15 bytes
+    size_t rle_len = rle_encode_rect(x, y, w, h, s_tx_buf + 15);
+    s_tx_buf[0] = PROTO_MAGIC_0;
+    s_tx_buf[1] = PROTO_MAGIC_1;
+    s_tx_buf[2] = CMD_RECT_RLE;
+    s_tx_buf[3] = (uint8_t)(x & 0xFF);
+    s_tx_buf[4] = (uint8_t)(x >> 8);
+    s_tx_buf[5] = (uint8_t)(y & 0xFF);
+    s_tx_buf[6] = (uint8_t)(y >> 8);
+    s_tx_buf[7] = (uint8_t)(w & 0xFF);
+    s_tx_buf[8] = (uint8_t)(w >> 8);
+    s_tx_buf[9] = (uint8_t)(h & 0xFF);
+    s_tx_buf[10] = (uint8_t)(h >> 8);
+    s_tx_buf[11] = (uint8_t)(rle_len & 0xFF);
+    s_tx_buf[12] = (uint8_t)((rle_len >> 8) & 0xFF);
+    s_tx_buf[13] = (uint8_t)((rle_len >> 16) & 0xFF);
+    s_tx_buf[14] = (uint8_t)((rle_len >> 24) & 0xFF);
+    // 2-byte end marker for strict frame validation
+    s_tx_buf[15 + rle_len] = 0x55;
+    s_tx_buf[16 + rle_len] = 0xAA;
+
+    if (write_all(s_tx_buf, 17 + rle_len)) {
+        s_frames_sent++;
+        s_bytes_sent += (uint32_t)(17 + rle_len);
+    }
+    gfx_clear_dirty();
+}
+
+void vdisp_beep(uint16_t freq_hz, uint16_t dur_ms) {
+    if (!s_host_connected || !theme_sound_enabled()) return;
+    uint8_t pkt[9] = {
+        PROTO_MAGIC_0, PROTO_MAGIC_1, CMD_BEEP,
+        (uint8_t)(freq_hz & 0xFF), (uint8_t)(freq_hz >> 8),
+        (uint8_t)(dur_ms & 0xFF), (uint8_t)(dur_ms >> 8),
+        0x55, 0xAA
+    };
+    write_all(pkt, sizeof(pkt));
+}
+
+void vdisp_http_request(const char *url) {
+    if (!s_host_connected || !url) return;
+    size_t ulen = strlen(url);
+    if (ulen > 120) ulen = 120;
+    uint8_t pkt[130];
+    pkt[0] = PROTO_MAGIC_0;
+    pkt[1] = PROTO_MAGIC_1;
+    pkt[2] = CMD_HTTP_REQ;
+    pkt[3] = (uint8_t)(ulen & 0xFF);
+    pkt[4] = (uint8_t)(ulen >> 8);
+    memcpy(pkt + 5, url, ulen);
+    pkt[5 + ulen] = 0x55;
+    pkt[6 + ulen] = 0xAA;
+    write_all(pkt, 7 + ulen);
+}
+
+static char s_http_rx[2048];
+static int  s_http_rx_len = 0;
+static char s_host_info[64] = "No host info yet";
+
+const char *vdisp_http_data(int *len_out) {
+    if (len_out) *len_out = s_http_rx_len;
+    return s_http_rx;
+}
+
+const char *vdisp_host_info(void) {
+    return s_host_info;
+}
+
+void vdisp_send_file_pull(const char *name, const char *data, uint16_t len) {
+    if (!s_host_connected || !name || !data) return;
+    size_t nlen = strlen(name);
+    if (nlen > 23) nlen = 23;
+    if (len > 1020) len = 1020;
+    uint8_t hdr[6] = {
+        PROTO_MAGIC_0, PROTO_MAGIC_1, CMD_FILE_PULL,
+        (uint8_t)nlen, (uint8_t)(len & 0xFF), (uint8_t)(len >> 8)
+    };
+    uint8_t ftr[2] = { 0x55, 0xAA };
+    write_all(hdr, sizeof(hdr));
+    write_all((const uint8_t *)name, nlen);
+    write_all((const uint8_t *)data, len);
+    write_all(ftr, sizeof(ftr));
+}
+
+// File drop, HTTP rx, & Host info state
+static uint8_t s_f_step = 0; // 0=normal, 1..3=file, 4..5=http, 6..7=host_info
+static uint8_t s_f_nlen = 0;
+static uint16_t s_f_dlen = 0;
+static uint16_t s_f_pos = 0;
+static char s_f_name[24];
+static char s_f_data[1024];
+
+bool vdisp_poll_input(input_event_t *evt) {
+    uint8_t b;
+    while (usb_serial_jtag_read_bytes(&b, 1, 0) == 1) {
+        if (s_f_step == 6) {
+            s_f_nlen = b;
+            s_f_pos = 0;
+            if (s_f_nlen == 0 || s_f_nlen >= sizeof(s_host_info)) { s_f_step = 0; s_rx_pos = 0; }
+            else s_f_step = 7;
+            continue;
+        } else if (s_f_step == 7) {
+            s_host_info[s_f_pos++] = (char)b;
+            if (s_f_pos == s_f_nlen) {
+                s_host_info[s_f_nlen] = '\0';
+                s_f_step = 0; s_rx_pos = 0;
+                evt->type = INPUT_HOST_INFO;
+                return true;
+            }
+            continue;
+        } else if (s_f_step == 4) {
+            s_rx_pkt[s_rx_pos++] = b;
+            if (s_rx_pos == 2) {
+                s_f_dlen = (uint16_t)(s_rx_pkt[0] | (s_rx_pkt[1] << 8));
+                s_f_pos = 0;
+                if (s_f_dlen >= sizeof(s_http_rx)) s_f_dlen = sizeof(s_http_rx) - 1;
+                if (s_f_dlen == 0) {
+                    s_http_rx[0] = '\0'; s_http_rx_len = 0;
+                    s_f_step = 0; s_rx_pos = 0;
+                    evt->type = INPUT_HTTP_DATA;
+                    return true;
+                }
+                s_f_step = 5;
+            }
+            continue;
+        } else if (s_f_step == 5) {
+            s_http_rx[s_f_pos++] = (char)b;
+            if (s_f_pos == s_f_dlen) {
+                s_http_rx[s_f_dlen] = '\0';
+                s_http_rx_len = s_f_dlen;
+                s_f_step = 0; s_rx_pos = 0;
+                evt->type = INPUT_HTTP_DATA;
+                return true;
+            }
+            continue;
+        } else if (s_f_step == 1) {
+            s_rx_pkt[s_rx_pos++] = b;
+            if (s_rx_pos == 3) {
+                s_f_nlen = s_rx_pkt[0];
+                s_f_dlen = (uint16_t)(s_rx_pkt[1] | (s_rx_pkt[2] << 8));
+                s_f_pos = 0;
+                if (s_f_nlen == 0 || s_f_nlen >= 24 || s_f_dlen >= sizeof(s_f_data)) {
+                    s_f_step = 0; s_rx_pos = 0;
+                } else {
+                    s_f_step = 2;
+                }
+            }
+            continue;
+        } else if (s_f_step == 2) {
+            s_f_name[s_f_pos++] = (char)b;
+            if (s_f_pos == s_f_nlen) {
+                s_f_name[s_f_nlen] = '\0';
+                s_f_pos = 0;
+                s_f_step = (s_f_dlen > 0) ? 3 : 0;
+                if (s_f_dlen == 0) {
+                    fs_write(s_f_name, "", 0);
+                    evt->type = INPUT_FILE_DROP;
+                    s_rx_pos = 0;
+                    return true;
+                }
+            }
+            continue;
+        } else if (s_f_step == 3) {
+            s_f_data[s_f_pos++] = (char)b;
+            if (s_f_pos == s_f_dlen) {
+                fs_write(s_f_name, s_f_data, s_f_dlen);
+                s_f_step = 0;
+                s_rx_pos = 0;
+                evt->type = INPUT_FILE_DROP;
+                return true;
+            }
+            continue;
+        }
+
+        if (s_rx_pos == 0) {
+            if (b == PROTO_MAGIC_0) s_rx_pkt[s_rx_pos++] = b;
+        } else if (s_rx_pos == 1) {
+            if (b == PROTO_MAGIC_1) s_rx_pkt[s_rx_pos++] = b;
+            else s_rx_pos = (b == PROTO_MAGIC_0) ? 1 : 0;
+        } else {
+            s_rx_pkt[s_rx_pos++] = b;
+            if (s_rx_pos == 3 && s_rx_pkt[2] == INPUT_FILE_DROP) {
+                s_f_step = 1;
+                s_rx_pos = 0;
+                continue;
+            }
+            if (s_rx_pos == 3 && s_rx_pkt[2] == INPUT_HTTP_DATA) {
+                s_f_step = 4;
+                s_rx_pos = 0;
+                continue;
+            }
+            if (s_rx_pos == 3 && s_rx_pkt[2] == INPUT_HOST_INFO) {
+                s_f_step = 6;
+                s_rx_pos = 0;
+                continue;
+            }
+            if (s_rx_pos == 9) {
+                s_rx_pos = 0;
+                evt->type = (input_type_t)s_rx_pkt[2];
+                evt->a = (int16_t)(s_rx_pkt[3] | (s_rx_pkt[4] << 8));
+                evt->b = (int16_t)(s_rx_pkt[5] | (s_rx_pkt[6] << 8));
+                evt->c = (uint16_t)(s_rx_pkt[7] | (s_rx_pkt[8] << 8));
+                s_host_connected = true;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+uint32_t vdisp_frames_sent(void) { return s_frames_sent; }
+uint32_t vdisp_bytes_sent(void) { return s_bytes_sent; }
