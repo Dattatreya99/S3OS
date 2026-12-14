@@ -199,6 +199,32 @@ void gfx_draw_rect(int x, int y, int w, int h, uint16_t color) {
     gfx_vline(x + w - 1, y, h, color);
 }
 
+void gfx_circle(int cx, int cy, int r, uint16_t color) {
+    int x = r, y = 0, err = 1 - x;
+    while (x >= y) {
+        gfx_pixel(cx + x, cy + y, color); gfx_pixel(cx + y, cy + x, color);
+        gfx_pixel(cx - y, cy + x, color); gfx_pixel(cx - x, cy + y, color);
+        gfx_pixel(cx - x, cy - y, color); gfx_pixel(cx - y, cy - x, color);
+        gfx_pixel(cx + y, cy - x, color); gfx_pixel(cx + x, cy - y, color);
+        y++;
+        if (err < 0) err += 2 * y + 1;
+        else { x--; err += 2 * (y - x + 1); }
+    }
+}
+
+void gfx_fill_circle(int cx, int cy, int r, uint16_t color) {
+    int x = r, y = 0, err = 1 - x;
+    while (x >= y) {
+        gfx_hline(cx - x, cy + y, 2 * x + 1, color);
+        gfx_hline(cx - x, cy - y, 2 * x + 1, color);
+        gfx_hline(cx - y, cy + x, 2 * y + 1, color);
+        gfx_hline(cx - y, cy - x, 2 * y + 1, color);
+        y++;
+        if (err < 0) err += 2 * y + 1;
+        else { x--; err += 2 * (y - x + 1); }
+    }
+}
+
 void gfx_line(int x0, int y0, int x1, int y1, uint16_t color) {
     int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
     int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;

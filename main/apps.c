@@ -7,6 +7,8 @@
 #include "net.h"
 #include "ble.h"
 #include "vm.h"
+#include "js.h"
+#include "elf_ldr.h"
 #include "theme.h"
 #include "driver/gpio.h"
 #include "driver/temperature_sensor.h"
@@ -34,12 +36,13 @@ static int  s_term_count = 0;
 static char s_term_in[40];
 static int  s_term_in_len = 0;
 
-// --- Notepad ---
+// --- Notepad & Shared Clipboard ---
 #define NOTE_MAX 512
 static char s_note_file[24] = "readme.txt";
 static char s_note_buf[NOTE_MAX];
 static int  s_note_len = 0;
 static char s_note_status[24] = "";
+static char s_clipboard[128] = "";
 
 // --- File Explorer ---
 static fs_entry_t s_files[FS_MAX_FILES];
@@ -100,6 +103,8 @@ static int  s_br_hist_n = 0;
 static char s_br_title[32] = "S3OS Browser";
 static char s_br_text[2048] = "Type URL & press Enter or Go.\nBookmarks: info.cern.ch\n           example.com\n           wttr.in/?format=3";
 static int  s_br_scroll = 0;
+static bool s_br_gfx_mode = false;
+static bool s_br_gfx_ready = false;
 
 // --- External Devices (I2C + Chip ID) ---
 static const int s_i2c_sda[3] = { 8, 4, 1 };
@@ -154,6 +159,13 @@ static void browser_go(void) {
         if (s_br_hist_n < 6) snprintf(s_br_hist[s_br_hist_n++], 64, "%s", s_br_url);
     }
     s_br_scroll = 0;
+    s_br_gfx_ready = false;
+    if (s_br_gfx_mode) {
+        snprintf(s_br_title, sizeof(s_br_title), "Gfx Proxy...");
+        snprintf(s_br_text, sizeof(s_br_text), "Rendering %s...", s_br_url);
+        vdisp_web_gfx_request(s_br_url);
+        return;
+    }
     if (net_is_connected()) {
         snprintf(s_br_title, sizeof(s_br_title), "Wi-Fi...");
         int st = net_browser_fetch(s_br_url, s_br_title, sizeof(s_br_title), s_br_text, sizeof(s_br_text));
@@ -170,9 +182,16 @@ void apps_on_http_data(void) {
     int len = 0;
     const char *raw = vdisp_http_data(&len);
     s_br_scroll = 0;
+    s_br_gfx_ready = false;
     snprintf(s_br_text, sizeof(s_br_text), "%.*s", len, raw);
     snprintf(s_br_title, sizeof(s_br_title), "USB-Net OK");
     vdisp_beep(780, 40);
+}
+
+void apps_on_web_img(void) {
+    s_br_gfx_ready = true;
+    snprintf(s_br_title, sizeof(s_br_title), "Gfx OK");
+    vdisp_beep(840, 40);
 }
 
 static void term_print(const char *line) {
@@ -248,7 +267,17 @@ static void mines_reveal(int r, int c) {
 }
 
 static void run_vm_file(const char *name) {
+    if (strstr(name, ".elf")) {
+        elf_ldr_run(name, term_print);
+        return;
+    }
+    if (strstr(name, ".js")) {
+        vm_pkg_close();
+        if (js_load_file(name, term_print) && s_open_cb) s_open_cb(APP_VMGFX);
+        return;
+    }
     if (strstr(name, ".s3app")) {
+        js_close();
         if (vm_load_pkg(name, term_print) && s_open_cb) s_open_cb(APP_VMGFX);
         return;
     }
@@ -257,6 +286,7 @@ static void run_vm_file(const char *name) {
         term_print("script not found");
         return;
     }
+    js_close();
     vm_run_script(buf, term_print);
     if (vm_has_gfx() && s_open_cb) s_open_cb(APP_VMGFX);
 }
@@ -305,6 +335,16 @@ static void term_exec(const char *cmd) {
     } else if (strncmp(cmd, "ota ", 4) == 0) {
         term_print("Starting OTA...");
         if (!net_ota_update(cmd + 4)) term_print("OTA failed");
+    } else if (strncmp(cmd, "install ", 8) == 0) {
+        const char *sp = strchr(cmd + 8, ' ');
+        if (!sp) term_print("use: install <url> <file>");
+        else {
+            char url[64]; size_t ul = (size_t)(sp - (cmd + 8));
+            if (ul > 63) ul = 63;
+            memcpy(url, cmd + 8, ul); url[ul] = '\0';
+            term_print(net_install_url(url, sp + 1) ? "installed!" : "install err");
+            apps_refresh_files();
+        }
     } else if (strncmp(cmd, "run ", 4) == 0) {
         run_vm_file(cmd + 4);
     } else if (strcmp(cmd, "mem") == 0) {
@@ -341,6 +381,14 @@ static void term_exec(const char *cmd) {
         s_term_count = 0;
     } else if (strncmp(cmd, "echo ", 5) == 0) {
         term_print(cmd + 5);
+    } else if (strncmp(cmd, "setpin ", 7) == 0) {
+        if (strlen(cmd + 7) == 4) { theme_set_pin(cmd + 7, true); term_print("PIN updated"); }
+        else term_print("use: setpin 1234");
+    } else if (strncmp(cmd, "copy ", 5) == 0) {
+        snprintf(s_clipboard, sizeof(s_clipboard), "%s", cmd + 5);
+        term_print("copied.");
+    } else if (strcmp(cmd, "paste") == 0) {
+        term_print(s_clipboard[0] ? s_clipboard : "(empty)");
     } else if (strcmp(cmd, "reboot") == 0) {
         if (s_power_cb) s_power_cb(1);
     } else if (strcmp(cmd, "sleep") == 0) {
@@ -460,7 +508,7 @@ void apps_draw(app_id_t id, int cx, int cy, int cw, int ch) {
             gfx_text(cx + 5, cy + 76 + (int)i * 9, buf, th->text_dim, 0, true);
         }
     } else if (id == APP_FILES) {
-        const char *btns[5] = { "New", "Open", "Ren", "Del", "Pull" };
+        const char *btns[5] = { "New", "Open", "Run", "Del", "Pull" };
         for (int i = 0; i < 5; i++) {
             int bx = cx + 3 + i * 32;
             gfx_fill_rect(bx, cy + 2, 30, 12, th->accent_dark);
@@ -478,10 +526,14 @@ void apps_draw(app_id_t id, int cx, int cy, int cw, int ch) {
         char fbuf[32]; snprintf(fbuf, sizeof(fbuf), "/fs: %u/%u KB", (unsigned)fu, (unsigned)ft);
         gfx_text(cx + 4, cy + ch - 10, fbuf, th->text_dim, 0, true);
     } else if (id == APP_NOTEPAD) {
-        gfx_fill_rect(cx + 2, cy + 2, cw - 42, 12, th->taskbar);
+        gfx_fill_rect(cx + 2, cy + 2, cw - 86, 12, th->taskbar);
         gfx_text(cx + 5, cy + 5, s_note_file, th->accent, 0, true);
-        gfx_fill_rect(cx + cw - 38, cy + 2, 34, 12, COL_GREEN);
-        gfx_text(cx + cw - 33, cy + 5, "Save", COL_BLACK, 0, true);
+        gfx_fill_rect(cx + cw - 82, cy + 2, 22, 12, th->accent_dark);
+        gfx_text(cx + cw - 79, cy + 5, "Cp", COL_WHITE, 0, true);
+        gfx_fill_rect(cx + cw - 58, cy + 2, 22, 12, th->accent_dark);
+        gfx_text(cx + cw - 55, cy + 5, "Ps", COL_WHITE, 0, true);
+        gfx_fill_rect(cx + cw - 34, cy + 2, 30, 12, COL_GREEN);
+        gfx_text(cx + cw - 31, cy + 5, "Save", COL_BLACK, 0, true);
         gfx_fill_rect(cx + 2, cy + 16, cw - 4, ch - 28, RGB565(16, 20, 28));
         int tx = cx + 5, ty = cy + 19;
         for (int i = 0; i < s_note_len; i++) {
@@ -621,30 +673,37 @@ void apps_draw(app_id_t id, int cx, int cy, int cw, int ch) {
         gfx_fill_rect(cx + cw - 30, cy + 2, 26, 12, th->accent);
         gfx_text(cx + cw - 24, cy + 5, "Go", COL_WHITE, 0, true);
 
-        // Quick bookmark bar
+        // Quick bookmark bar + [Gfx] mode toggle
         static const char *bms[3] = { "example", "cern", "wttr" };
         for (int i = 0; i < 3; i++) {
-            int bx = cx + 2 + i * 54;
-            gfx_fill_rect(bx, cy + 16, 51, 11, th->accent_dark);
-            gfx_text(bx + 4, cy + 18, bms[i], COL_WHITE, 0, true);
+            int bx = cx + 2 + i * 50;
+            gfx_fill_rect(bx, cy + 16, 48, 11, th->accent_dark);
+            gfx_text(bx + 3, cy + 18, bms[i], COL_WHITE, 0, true);
         }
-        gfx_text(cx + 168, cy + 18, net_is_connected() ? "[WiFi]" : "[USB]", COL_GREEN, 0, true);
+        gfx_fill_rect(cx + 154, cy + 16, 32, 11, s_br_gfx_mode ? COL_GREEN : th->win_border);
+        gfx_text(cx + 158, cy + 18, "Gfx", s_br_gfx_mode ? COL_BLACK : COL_WHITE, 0, true);
+        gfx_text(cx + 190, cy + 18, net_is_connected() ? "[WiFi]" : "[USB]", COL_GREEN, 0, true);
 
-        gfx_fill_rect(cx + 2, cy + 29, cw - 4, ch - 43, RGB565(16, 20, 28));
-        // Word-wrap s_br_text into lines
-        int max_c = (cw - 10) / 6;
-        int line_no = 0, ty = cy + 32;
-        const char *p = s_br_text;
-        while (*p && ty < cy + ch - 20) {
-            char line[48]; int lc = 0;
-            while (*p && *p != '\n' && lc < max_c && lc < 46) line[lc++] = *p++;
-            line[lc] = '\0';
-            if (*p == '\n') p++;
-            if (line_no >= s_br_scroll) {
-                gfx_text(cx + 5, ty, line, COL_TEXT, 0, true);
-                ty += 9;
+        int iw = 0, ih = 0;
+        const uint16_t *wimg = vdisp_web_img(&iw, &ih);
+        if (s_br_gfx_mode && s_br_gfx_ready && wimg) {
+            gfx_blit_rgb565(cx + 2, cy + 29, iw, ih, wimg);
+        } else {
+            gfx_fill_rect(cx + 2, cy + 29, cw - 4, ch - 43, RGB565(16, 20, 28));
+            int max_c = (cw - 10) / 6;
+            int line_no = 0, ty = cy + 32;
+            const char *p = s_br_text;
+            while (*p && ty < cy + ch - 20) {
+                char line[48]; int lc = 0;
+                while (*p && *p != '\n' && lc < max_c && lc < 46) line[lc++] = *p++;
+                line[lc] = '\0';
+                if (*p == '\n') p++;
+                if (line_no >= s_br_scroll) {
+                    gfx_text(cx + 5, ty, line, COL_TEXT, 0, true);
+                    ty += 9;
+                }
+                line_no++;
             }
-            line_no++;
         }
         // Bottom nav: [<] [Up] [Dn] + title
         gfx_fill_rect(cx + 2, cy + ch - 12, 18, 10, th->accent_dark); gfx_text(cx + 8, cy + ch - 10, "<", COL_WHITE, 0, true);
@@ -707,11 +766,8 @@ bool apps_click(app_id_t id, int cx, int cy, int cw, int ch, int mx, int my, boo
                 notepad_load(s_files[s_file_sel].name);
                 if (s_open_cb) s_open_cb(APP_NOTEPAD);
             } else if (bi == 2 && s_file_sel < s_file_count) {
-                char nn[24]; snprintf(nn, sizeof(nn), "ren_%s", s_files[s_file_sel].name);
-                nn[22] = '\0';
-                fs_rename(s_files[s_file_sel].name, nn);
-                apps_refresh_files();
-                vdisp_beep(740, 35);
+                run_vm_file(s_files[s_file_sel].name);
+                if (!js_active() && !vm_pkg_active() && !vm_has_gfx() && s_open_cb) s_open_cb(APP_TERMINAL);
             } else if (bi == 3 && s_file_sel < s_file_count) {
                 fs_delete(s_files[s_file_sel].name);
                 apps_refresh_files();
@@ -728,11 +784,22 @@ bool apps_click(app_id_t id, int cx, int cy, int cw, int ch, int mx, int my, boo
         int idx = (my - (cy + 16)) / 11;
         if (idx >= 0 && idx < s_file_count) s_file_sel = idx;
     } else if (id == APP_NOTEPAD) {
-        if (my >= cy + 2 && my < cy + 14 && mx >= cx + cw - 38) {
-            if (fs_write(s_note_file, s_note_buf, (size_t)s_note_len)) {
-                snprintf(s_note_status, sizeof(s_note_status), "Saved %dB!", s_note_len);
-                apps_refresh_files();
-                vdisp_beep(780, 40);
+        if (my >= cy + 2 && my < cy + 14) {
+            if (mx >= cx + cw - 82 && mx < cx + cw - 60) {
+                snprintf(s_clipboard, sizeof(s_clipboard), "%.127s", s_note_buf);
+                snprintf(s_note_status, sizeof(s_note_status), "Copied");
+            } else if (mx >= cx + cw - 58 && mx < cx + cw - 36) {
+                size_t cl = strlen(s_clipboard);
+                if (s_note_len + (int)cl < NOTE_MAX - 1) {
+                    memcpy(s_note_buf + s_note_len, s_clipboard, cl);
+                    s_note_len += (int)cl; s_note_buf[s_note_len] = '\0';
+                }
+            } else if (mx >= cx + cw - 34) {
+                if (fs_write(s_note_file, s_note_buf, (size_t)s_note_len)) {
+                    snprintf(s_note_status, sizeof(s_note_status), "Saved %dB!", s_note_len);
+                    apps_refresh_files();
+                    vdisp_beep(780, 40);
+                }
             }
         }
     } else if (id == APP_WIFI) {
@@ -812,12 +879,17 @@ bool apps_click(app_id_t id, int cx, int cy, int cw, int ch, int mx, int my, boo
         if (my >= cy + 2 && my < cy + 14 && mx >= cx + cw - 30) {
             browser_go();
         } else if (my >= cy + 16 && my < cy + 27) {
-            static const char *urls[3] = { "example.com", "info.cern.ch", "wttr.in/?format=3" };
-            int bi = (mx - (cx + 2)) / 54;
-            if (bi >= 0 && bi < 3) {
-                snprintf(s_br_url, sizeof(s_br_url), "%s", urls[bi]);
-                s_br_url_len = (int)strlen(s_br_url);
+            if (mx >= cx + 154 && mx < cx + 186) {
+                s_br_gfx_mode = !s_br_gfx_mode;
                 browser_go();
+            } else {
+                static const char *urls[3] = { "example.com", "info.cern.ch", "wttr.in/?format=3" };
+                int bi = (mx - (cx + 2)) / 50;
+                if (bi >= 0 && bi < 3) {
+                    snprintf(s_br_url, sizeof(s_br_url), "%s", urls[bi]);
+                    s_br_url_len = (int)strlen(s_br_url);
+                    browser_go();
+                }
             }
         } else if (my >= cy + ch - 12) {
             if (mx < cx + 20 && s_br_hist_n > 1) {
@@ -835,9 +907,11 @@ bool apps_click(app_id_t id, int cx, int cy, int cw, int ch, int mx, int my, boo
             else if (mx >= cx + 114 && mx < cx + 168) { s_i2c_pair = (s_i2c_pair + 1) % 3; }
         }
     } else if (id == APP_VMGFX) {
-        vm_pkg_click(mx - (cx + 2), my - (cy + 2));
+        if (js_active()) js_click(mx - (cx + 2), my - (cy + 2));
+        else vm_pkg_click(mx - (cx + 2), my - (cy + 2));
     } else if (id == APP_VMGFX) {
-        vm_pkg_key(ch);
+        if (js_active()) js_key(ch);
+        else vm_pkg_key(ch);
         return true;
     }
     return false;
@@ -909,7 +983,8 @@ bool apps_key(app_id_t id, uint8_t ch) {
             s_br_url[s_br_url_len++] = (char)ch; s_br_url[s_br_url_len] = '\0'; return true;
         }
     } else if (id == APP_VMGFX) {
-        vm_pkg_key(ch);
+        if (js_active()) js_key(ch);
+        else vm_pkg_key(ch);
         return true;
     }
     return false;

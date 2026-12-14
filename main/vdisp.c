@@ -14,6 +14,7 @@
 #define CMD_BEEP      0x02
 #define CMD_HTTP_REQ  0x03
 #define CMD_FILE_PULL 0x04
+#define CMD_WEB_GFX   0x05
 
 // Worst-case RLE buffer for full 320x240 frame
 static uint8_t *s_tx_buf = NULL;
@@ -173,6 +174,26 @@ void vdisp_http_request(const char *url) {
 static char s_http_rx[2048];
 static int  s_http_rx_len = 0;
 static char s_host_info[64] = "No host info yet";
+static uint16_t *s_web_img = NULL;
+static int s_web_w = 0, s_web_h = 0;
+
+void vdisp_web_gfx_request(const char *url) {
+    if (!s_host_connected || !url) return;
+    size_t ulen = strlen(url);
+    if (ulen > 120) ulen = 120;
+    uint8_t pkt[130];
+    pkt[0] = PROTO_MAGIC_0; pkt[1] = PROTO_MAGIC_1; pkt[2] = CMD_WEB_GFX;
+    pkt[3] = (uint8_t)(ulen & 0xFF); pkt[4] = (uint8_t)(ulen >> 8);
+    memcpy(pkt + 5, url, ulen);
+    pkt[5 + ulen] = 0x55; pkt[6 + ulen] = 0xAA;
+    write_all(pkt, 7 + ulen);
+}
+
+const uint16_t *vdisp_web_img(int *w_out, int *h_out) {
+    if (w_out) *w_out = s_web_w;
+    if (h_out) *h_out = s_web_h;
+    return s_web_img;
+}
 
 const char *vdisp_http_data(int *len_out) {
     if (len_out) *len_out = s_http_rx_len;
@@ -199,18 +220,42 @@ void vdisp_send_file_pull(const char *name, const char *data, uint16_t len) {
     write_all(ftr, sizeof(ftr));
 }
 
-// File drop, HTTP rx, & Host info state
-static uint8_t s_f_step = 0; // 0=normal, 1..3=file, 4..5=http, 6..7=host_info
+// File drop, HTTP rx, Host info, & Web Img state
+static uint8_t s_f_step = 0; // 0=normal, 1..3=file, 4..5=http, 6..7=host, 8..9=web_img
 static uint8_t s_f_nlen = 0;
 static uint16_t s_f_dlen = 0;
 static uint16_t s_f_pos = 0;
+static uint32_t s_img_pos = 0, s_img_total = 0;
 static char s_f_name[24];
 static char s_f_data[1024];
 
 bool vdisp_poll_input(input_event_t *evt) {
     uint8_t b;
     while (usb_serial_jtag_read_bytes(&b, 1, 0) == 1) {
-        if (s_f_step == 6) {
+        if (s_f_step == 8) {
+            s_rx_pkt[s_rx_pos++] = b;
+            if (s_rx_pos == 4) {
+                s_web_w = s_rx_pkt[0] | (s_rx_pkt[1] << 8);
+                s_web_h = s_rx_pkt[2] | (s_rx_pkt[3] << 8);
+                s_img_total = (uint32_t)s_web_w * (uint32_t)s_web_h * 2U;
+                s_img_pos = 0;
+                if (s_img_total == 0 || s_img_total > 240U * 128U * 2U) {
+                    s_f_step = 0; s_rx_pos = 0;
+                } else {
+                    if (!s_web_img) s_web_img = heap_caps_malloc(240 * 128 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                    s_f_step = s_web_img ? 9 : 0;
+                }
+            }
+            continue;
+        } else if (s_f_step == 9) {
+            ((uint8_t *)s_web_img)[s_img_pos++] = b;
+            if (s_img_pos >= s_img_total) {
+                s_f_step = 0; s_rx_pos = 0;
+                evt->type = INPUT_WEB_IMG;
+                return true;
+            }
+            continue;
+        } else if (s_f_step == 6) {
             s_f_nlen = b;
             s_f_pos = 0;
             if (s_f_nlen == 0 || s_f_nlen >= sizeof(s_host_info)) { s_f_step = 0; s_rx_pos = 0; }
@@ -308,6 +353,11 @@ bool vdisp_poll_input(input_event_t *evt) {
             }
             if (s_rx_pos == 3 && s_rx_pkt[2] == INPUT_HOST_INFO) {
                 s_f_step = 6;
+                s_rx_pos = 0;
+                continue;
+            }
+            if (s_rx_pos == 3 && s_rx_pkt[2] == INPUT_WEB_IMG) {
+                s_f_step = 8;
                 s_rx_pos = 0;
                 continue;
             }

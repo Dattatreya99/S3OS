@@ -12,9 +12,32 @@
 static esp_lcd_panel_handle_t s_lcd = NULL;
 #endif
 
+#ifdef CONFIG_S3OS_INPUT_I2C_TOUCH
+#include "driver/i2c_master.h"
+static i2c_master_dev_handle_t s_touch_dev = NULL;
+static bool s_touch_down = false;
+#endif
+
 bool hal_disp_init(void) {
     // Always keep vdisp active for USB monitor/bridge
     bool ok = vdisp_init();
+
+#ifdef CONFIG_S3OS_INPUT_I2C_TOUCH
+    i2c_master_bus_config_t tbus = {
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .i2c_port = I2C_NUM_1,
+        .scl_io_num = CONFIG_S3OS_TOUCH_SCL,
+        .sda_io_num = CONFIG_S3OS_TOUCH_SDA,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    i2c_master_bus_handle_t thdl = NULL;
+    if (i2c_new_master_bus(&tbus, &thdl) == ESP_OK) {
+        uint8_t addr = (i2c_master_probe(thdl, 0x38, 10) == ESP_OK) ? 0x38 : 0x15; // FT6236 or CST816
+        i2c_device_config_t dcfg = { .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = addr, .scl_speed_hz = 400000 };
+        i2c_master_bus_add_device(thdl, &dcfg, &s_touch_dev);
+    }
+#endif
 
 #ifdef CONFIG_S3OS_DISP_ST7789
     spi_bus_config_t buscfg = {
@@ -77,6 +100,25 @@ void hal_disp_beep(uint16_t freq_hz, uint16_t dur_ms) {
 }
 
 bool hal_input_poll(input_event_t *evt) {
+#ifdef CONFIG_S3OS_INPUT_I2C_TOUCH
+    if (s_touch_dev) {
+        uint8_t reg = 0x02, buf[5] = {0};
+        if (i2c_master_transmit_receive(s_touch_dev, &reg, 1, buf, 5, 5) == ESP_OK) {
+            uint8_t pts = buf[0] & 0x0F;
+            if (pts > 0) {
+                int16_t tx = (int16_t)(((buf[1] & 0x0F) << 8) | buf[2]);
+                int16_t ty = (int16_t)(((buf[3] & 0x0F) << 8) | buf[4]);
+                s_touch_down = true;
+                evt->type = INPUT_MOUSE_BTN; evt->a = tx; evt->b = ty; evt->c = 1;
+                return true;
+            } else if (s_touch_down) {
+                s_touch_down = false;
+                evt->type = INPUT_MOUSE_BTN; evt->a = 0; evt->b = 0; evt->c = 0;
+                return true;
+            }
+        }
+    }
+#endif
     return vdisp_poll_input(evt);
 }
 

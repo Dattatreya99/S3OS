@@ -70,6 +70,23 @@ bool fs_init(void) {
             "TEXT 6, 80, T, 1\n";
         fs_write("volt.s3app", volt, strlen(volt));
     }
+    if (stat("/fs/orbit.js", &st) != 0) {
+        const char *orbit =
+            "//NAME: Orbit JS Anim\n"
+            "function draw() {\n"
+            "  cls(0);\n"
+            "  circle(80, 56, 12, 6);\n"
+            "  let a = t * 6;\n"
+            "  let x1 = 80 + cos(a) * 34 / 100;\n"
+            "  let y1 = 56 + sin(a) * 28 / 100;\n"
+            "  circle(x1, y1, 5, 5);\n"
+            "  let x2 = x1 + cos(a * 3) * 12 / 100;\n"
+            "  let y2 = y1 + sin(a * 3) * 10 / 100;\n"
+            "  circle(x2, y2, 2, 1);\n"
+            "  text(4, 4, \"JS 30FPS\", 3);\n"
+            "}\n";
+        fs_write("orbit.js", orbit, strlen(orbit));
+    }
     return true;
 }
 

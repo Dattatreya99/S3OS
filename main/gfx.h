@@ -50,6 +50,8 @@ void gfx_fill_rect(int x, int y, int w, int h, uint16_t color);
 void gfx_blit_rgb565(int x, int y, int w, int h, const uint16_t *src);
 void gfx_blit_sprite(int x, int y, int w, int h, const uint16_t *src, uint16_t transparent_col);
 void gfx_draw_rect(int x, int y, int w, int h, uint16_t color);
+void gfx_circle(int cx, int cy, int r, uint16_t color);
+void gfx_fill_circle(int cx, int cy, int r, uint16_t color);
 void gfx_hline(int x, int y, int w, uint16_t color);
 void gfx_vline(int x, int y, int h, uint16_t color);
 void gfx_line(int x0, int y0, int x1, int y1, uint16_t color);

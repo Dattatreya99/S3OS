@@ -3,6 +3,7 @@
 #include "hal_disp.h"
 #include "vdisp.h"
 #include "vm.h"
+#include "js.h"
 #include "apps.h"
 #include "apps_extra.h"
 #include "hw_extras.h"
@@ -392,6 +393,11 @@ void wm_handle_input(const input_event_t *evt) {
         s_needs_redraw = true;
         return;
     }
+    if (evt->type == INPUT_WEB_IMG) {
+        apps_on_web_img();
+        s_needs_redraw = true;
+        return;
+    }
 
     if (evt->type == INPUT_MOUSE_MOVE || evt->type == INPUT_MOUSE_BTN) {
         int nx = evt->a, ny = evt->b;
@@ -572,7 +578,7 @@ void wm_handle_input(const input_event_t *evt) {
         if (s_locked) {
             uint8_t ch = (uint8_t)evt->a;
             if (ch == '\r' || ch == '\n') {
-                if (strcmp(s_pin_in, "1234") == 0) { s_locked = false; vdisp_beep(880, 50); }
+                if (strcmp(s_pin_in, theme_get_pin()) == 0) { s_locked = false; vdisp_beep(880, 50); }
                 else { vdisp_beep(220, 120); }
                 s_pin_len = 0; s_pin_in[0] = '\0';
                 s_needs_redraw = true;
@@ -622,9 +628,17 @@ void wm_tick(void) {
     }
     char rname[24];
     if (web_srv_pop_run(rname, sizeof(rname))) {
-        if (vm_load_pkg(rname, NULL)) open_or_focus_app(APP_VMGFX);
+        if (strstr(rname, ".js")) {
+            vm_pkg_close();
+            if (js_load_file(rname, NULL)) open_or_focus_app(APP_VMGFX);
+        } else {
+            js_close();
+            if (vm_load_pkg(rname, NULL)) open_or_focus_app(APP_VMGFX);
+        }
     }
-    if (top >= 0 && s_wins[top].id == APP_VMGFX && vm_pkg_tick()) s_needs_redraw = true;
+    if (top >= 0 && s_wins[top].id == APP_VMGFX) {
+        if (js_tick() || vm_pkg_tick()) s_needs_redraw = true;
+    }
     if (top >= 0 && s_wins[top].id == APP_SNAKE && apps_tick()) s_needs_redraw = true;
     if (apps_extra_tick(top >= 0 ? s_wins[top].id : -1)) s_needs_redraw = true;
     if (now - s_last_tick_ms >= 1000) { s_last_tick_ms = now; s_needs_redraw = true; }

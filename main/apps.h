@@ -40,6 +40,7 @@ void apps_new_note(const char *name);
 float apps_get_soc_temp(void);
 void apps_refresh_files(void);
 void apps_on_http_data(void);
+void apps_on_web_img(void);
 void apps_draw(app_id_t id, int cx, int cy, int cw, int ch);
 bool apps_click(app_id_t id, int cx, int cy, int cw, int ch, int mx, int my, bool right_btn);
 void apps_drag(app_id_t id, int cx, int cy, int mx, int my);

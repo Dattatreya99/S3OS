@@ -29,3 +29,5 @@ int  theme_auto_sleep_sec(void);
 void theme_cycle_auto_sleep(bool persist);
 bool theme_pin_enabled(void);
 void theme_toggle_pin(bool persist);
+const char *theme_get_pin(void);
+void theme_set_pin(const char *pin4, bool persist);

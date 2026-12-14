@@ -286,3 +286,29 @@ bool net_ota_update(const char *url) {
     }
     return false;
 }
+
+bool net_install_url(const char *url, const char *filename) {
+    if (!s_connected || !url || !filename) return false;
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .timeout_ms = 6000,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+    };
+    esp_http_client_handle_t cli = esp_http_client_init(&cfg);
+    if (!cli) return false;
+    if (esp_http_client_open(cli, 0) != ESP_OK) { esp_http_client_cleanup(cli); return false; }
+    esp_http_client_fetch_headers(cli);
+    char *buf = malloc(2048);
+    if (!buf) { esp_http_client_close(cli); esp_http_client_cleanup(cli); return false; }
+    int total = 0;
+    while (total < 2047) {
+        int r = esp_http_client_read(cli, buf + total, 2047 - total);
+        if (r <= 0) break;
+        total += r;
+    }
+    esp_http_client_close(cli);
+    esp_http_client_cleanup(cli);
+    bool ok = (total > 0) && fs_write(filename, buf, (size_t)total);
+    free(buf);
+    return ok;
+}

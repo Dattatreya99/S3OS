@@ -40,4 +40,14 @@ menu "S3OS Display & Input HAL"
         bool "Enable I2C Touch Controller (FT6236/CST816)"
         default n
 
+    config S3OS_TOUCH_SDA
+        int "Touch I2C SDA GPIO"
+        default 8
+        depends on S3OS_INPUT_I2C_TOUCH
+
+    config S3OS_TOUCH_SCL
+        int "Touch I2C SCL GPIO"
+        default 9
+        depends on S3OS_INPUT_I2C_TOUCH
+
 endmenu

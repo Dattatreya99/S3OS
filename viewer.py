@@ -22,6 +22,7 @@ CMD_RECT_RLE  = 0x01
 CMD_BEEP      = 0x02
 CMD_HTTP_REQ  = 0x03
 CMD_FILE_PULL = 0x04
+CMD_WEB_GFX   = 0x05
 
 EVT_MOUSE_MOVE = 1
 EVT_MOUSE_BTN  = 2
@@ -30,6 +31,7 @@ EVT_REFRESH    = 4
 EVT_FILE_DROP  = 5
 EVT_HTTP_DATA  = 6
 EVT_HOST_INFO  = 7
+EVT_WEB_IMG    = 8
 
 
 def play_beep(freq: int, dur_ms: int) -> None:
@@ -146,6 +148,29 @@ def fetch_url_worker(ser: serial.Serial, url: str) -> None:
         pass
 
 
+def fetch_web_gfx_worker(ser: serial.Serial, url: str) -> None:
+    import subprocess, tempfile
+    from PIL import Image
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+    tmp_png = os.path.join(tempfile.gettempdir(), "s3os_web_shot.png")
+    try:
+        subprocess.run(
+            [edge, "--headless", "--disable-gpu", "--window-size=640,340",
+             f"--screenshot={tmp_png}", url],
+            timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        im = Image.open(tmp_png).convert("RGB").resize((240, 128), Image.BILINEAR)
+        arr = np.asarray(im, dtype=np.uint16)
+        rgb565 = ((arr[:, :, 0] >> 3) << 11) | ((arr[:, :, 1] >> 2) << 5) | (arr[:, :, 2] >> 3)
+        raw = rgb565.astype("<u2").tobytes()
+        pkt = struct.pack("<BBBHH", 0xAA, 0x55, EVT_WEB_IMG, 240, 128) + raw
+        ser.write(pkt)
+    except Exception as e:
+        print("WebGfx error:", e)
+
+
 def open_serial_clean(port: str) -> serial.Serial:
     ser = serial.Serial()
     ser.port = port
@@ -206,6 +231,23 @@ def reader_thread(ser: serial.Serial, fb_rgb: np.ndarray, lock: threading.Lock,
                     url = bytes(buf[5:5 + ulen]).decode("ascii", errors="ignore")
                     del buf[:7 + ulen]
                     threading.Thread(target=fetch_url_worker, args=(ser, url), daemon=True).start()
+                else:
+                    del buf[:2]
+                continue
+
+            if cmd == CMD_WEB_GFX:
+                if len(buf) < 5:
+                    break
+                ulen = struct.unpack_from("<H", buf, 3)[0]
+                if ulen > 200:
+                    del buf[:2]
+                    continue
+                if len(buf) < 7 + ulen:
+                    break
+                if buf[5 + ulen] == 0x55 and buf[6 + ulen] == 0xAA:
+                    url = bytes(buf[5:5 + ulen]).decode("ascii", errors="ignore")
+                    del buf[:7 + ulen]
+                    threading.Thread(target=fetch_web_gfx_worker, args=(ser, url), daemon=True).start()
                 else:
                     del buf[:2]
                 continue

@@ -26,3 +26,4 @@ int  net_http_get(const char *host, char *out, size_t out_sz);
 void net_html_to_text(const char *html, int len, char *title_out, size_t title_sz, char *text_out, size_t text_sz);
 int  net_browser_fetch(const char *url, char *title_out, size_t title_sz, char *text_out, size_t text_sz);
 bool net_ota_update(const char *url);
+bool net_install_url(const char *url, const char *filename);
