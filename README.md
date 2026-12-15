@@ -2,6 +2,17 @@
 
 **S3OS** is a feature-rich, pure-C GUI operating system built on **ESP-IDF v5.5** for the **ESP32-S3-N16R8** (16 MB Flash, 8 MB Octal PSRAM, 240 MHz Dual-Core). It renders a **`480×320` RGB565** framebuffer in 8 MB PSRAM and streams delta-compressed, zero-division RLE updates to your laptop over USB-Serial/JTAG—or wirelessly over Wi-Fi—while also supporting physical SPI/RGB LCDs and I2C touchscreens (`hal_disp.c`).
 
+## Screenshots (Live Hardware Captures)
+| Doom Raycaster (`E1M1–E1M3`) | Render3D (`Luxo` & `Torus`) |
+| :---: | :---: |
+| ![Doom on S3OS](docs/doom.png) | ![Render3D Luxo](docs/render3d_luxo.png) |
+| **Render3D Shaded Torus** | **Runtime JS Arcade (`breakout.js`)** |
+| ![Render3D Torus](docs/render3d_torus.png) | ![Arcade Breakout](docs/arcade_breakout.png) |
+
+| Graphical `[Gfx]` Web Browser |
+| :---: |
+| ![WebGfx Browser](docs/browser_webgfx.png) |
+
 ## Key Highlights
 - **480×320 Window Manager & Desktop (`wm.c`, `gfx.c`, `vdisp.c`):**
   - Batched dirty-rectangle primitives, pixel-accurate delta framebuffer diffing (`s_prev_fb`), and sequential RLE streaming.
