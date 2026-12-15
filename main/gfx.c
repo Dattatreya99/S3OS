@@ -10,11 +10,11 @@ static int s_dirty_cnt = 0;
 static int s_clip_x0 = 0, s_clip_y0 = 0, s_clip_x1 = SCREEN_W - 1, s_clip_y1 = SCREEN_H - 1;
 
 bool gfx_init(void) {
-    // Allocate DMA-capable internal SRAM framebuffer for hardware-accelerated SPI/LCD & fast blitting
+    // Allocate framebuffer in 80MHz Octal PSRAM first to keep ~150 KB of internal SRAM free
     size_t sz = SCREEN_W * SCREEN_H * sizeof(uint16_t);
-    s_fb = heap_caps_malloc(sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    s_fb = heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_fb) {
-        s_fb = heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_fb = heap_caps_malloc(sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     }
     if (!s_fb) return false;
     memset(s_fb, 0, sz);
@@ -115,6 +115,12 @@ void gfx_reset_clip(void) {
     s_clip_x1 = SCREEN_W - 1; s_clip_y1 = SCREEN_H - 1;
 }
 
+static inline void put_px(int x, int y, uint16_t color) {
+    if (x >= s_clip_x0 && x <= s_clip_x1 && y >= s_clip_y0 && y <= s_clip_y1) {
+        s_fb[y * SCREEN_W + x] = color;
+    }
+}
+
 void gfx_pixel(int x, int y, uint16_t color) {
     if (x < s_clip_x0 || x > s_clip_x1 || y < s_clip_y0 || y > s_clip_y1) return;
     s_fb[y * SCREEN_W + x] = color;
@@ -202,69 +208,76 @@ void gfx_draw_rect(int x, int y, int w, int h, uint16_t color) {
 void gfx_circle(int cx, int cy, int r, uint16_t color) {
     int x = r, y = 0, err = 1 - x;
     while (x >= y) {
-        gfx_pixel(cx + x, cy + y, color); gfx_pixel(cx + y, cy + x, color);
-        gfx_pixel(cx - y, cy + x, color); gfx_pixel(cx - x, cy + y, color);
-        gfx_pixel(cx - x, cy - y, color); gfx_pixel(cx - y, cy - x, color);
-        gfx_pixel(cx + y, cy - x, color); gfx_pixel(cx + x, cy - y, color);
+        put_px(cx + x, cy + y, color); put_px(cx + y, cy + x, color);
+        put_px(cx - y, cy + x, color); put_px(cx - x, cy + y, color);
+        put_px(cx - x, cy - y, color); put_px(cx - y, cy - x, color);
+        put_px(cx + y, cy - x, color); put_px(cx + x, cy - y, color);
         y++;
         if (err < 0) err += 2 * y + 1;
         else { x--; err += 2 * (y - x + 1); }
     }
+    gfx_mark_dirty(cx - r, cy - r, r * 2 + 1, r * 2 + 1);
 }
 
 void gfx_fill_circle(int cx, int cy, int r, uint16_t color) {
     int x = r, y = 0, err = 1 - x;
     while (x >= y) {
-        gfx_hline(cx - x, cy + y, 2 * x + 1, color);
-        gfx_hline(cx - x, cy - y, 2 * x + 1, color);
-        gfx_hline(cx - y, cy + x, 2 * y + 1, color);
-        gfx_hline(cx - y, cy - x, 2 * y + 1, color);
+        for (int px = cx - x; px <= cx + x; px++) { put_px(px, cy + y, color); put_px(px, cy - y, color); }
+        for (int px = cx - y; px <= cx + y; px++) { put_px(px, cy + x, color); put_px(px, cy - x, color); }
         y++;
         if (err < 0) err += 2 * y + 1;
         else { x--; err += 2 * (y - x + 1); }
     }
+    gfx_mark_dirty(cx - r, cy - r, r * 2 + 1, r * 2 + 1);
 }
 
 void gfx_line(int x0, int y0, int x1, int y1, uint16_t color) {
+    int bx0 = x0 < x1 ? x0 : x1, by0 = y0 < y1 ? y0 : y1;
+    int bx1 = x0 > x1 ? x0 : x1, by1 = y0 > y1 ? y0 : y1;
     int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
     int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
     int err = dx + dy;
     while (1) {
-        gfx_pixel(x0, y0, color);
+        put_px(x0, y0, color);
         if (x0 == x1 && y0 == y1) break;
         int e2 = 2 * err;
         if (e2 >= dy) { err += dy; x0 += sx; }
         if (e2 <= dx) { err += dx; y0 += sy; }
     }
+    gfx_mark_dirty(bx0, by0, bx1 - bx0 + 1, by1 - by0 + 1);
 }
 
-void gfx_char(int x, int y, char c, uint16_t fg, uint16_t bg, bool transparent_bg) {
+static void draw_char_fast(int x, int y, char c, uint16_t fg, uint16_t bg, bool transparent_bg) {
     const uint8_t *glyph = font_get_glyph(c);
     for (int col = 0; col < 5; col++) {
         uint8_t bits = glyph[col];
         for (int row = 0; row < 7; row++) {
-            if (bits & (1 << row)) {
-                gfx_pixel(x + col, y + row, fg);
-            } else if (!transparent_bg) {
-                gfx_pixel(x + col, y + row, bg);
-            }
+            if (bits & (1 << row)) put_px(x + col, y + row, fg);
+            else if (!transparent_bg) put_px(x + col, y + row, bg);
         }
     }
     if (!transparent_bg) {
-        gfx_vline(x + 5, y, 7, bg);
+        for (int row = 0; row < 7; row++) put_px(x + 5, y + row, bg);
     }
 }
 
+void gfx_char(int x, int y, char c, uint16_t fg, uint16_t bg, bool transparent_bg) {
+    draw_char_fast(x, y, c, fg, bg, transparent_bg);
+    gfx_mark_dirty(x, y, 6, 7);
+}
+
 void gfx_text(int x, int y, const char *str, uint16_t fg, uint16_t bg, bool transparent_bg) {
-    int cx = x;
+    int cx = x, cy = y, max_x = x;
     while (*str) {
         if (*str == '\n') {
             cx = x;
-            y += 9;
+            cy += 9;
         } else {
-            gfx_char(cx, y, *str, fg, bg, transparent_bg);
+            draw_char_fast(cx, cy, *str, fg, bg, transparent_bg);
             cx += 6;
+            if (cx > max_x) max_x = cx;
         }
         str++;
     }
+    if (max_x > x) gfx_mark_dirty(x, y, max_x - x, cy - y + 7);
 }

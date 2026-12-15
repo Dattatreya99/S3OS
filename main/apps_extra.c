@@ -5,6 +5,14 @@
 #include "vdisp.h"
 #include "hw_extras.h"
 #include "sensors.h"
+#include "doom.h"
+#include "arcade.h"
+#include "render3d.h"
+#include "media.h"
+#include "smarthome.h"
+#include "gps.h"
+#include "chip8.h"
+#include "rewind.h"
 #include "esp_timer.h"
 #include <stdio.h>
 #include <string.h>
@@ -107,8 +115,22 @@ static void tet_reset(void) {
 void apps_extra_init(void) {
     tet_reset();
     sensors_init();
+    doom_init();
+    arcade_init();
+    render3d_init();
+    media_init();
+    smarthome_init();
+    gps_init();
+    chip8_init();
+    rewind_init();
     push_line(s_uart_lines, &s_uart_cnt, "UART1 115200 TX17/RX18");
     push_line(s_chat_lines, &s_chat_cnt, "ESP-NOW Broadcast Ready");
+}
+
+void apps_extra_close(int id) {
+    if (id == APP_RENDER3D) render3d_free();
+    else if (id == APP_MEDIA) media_free();
+    else if (id == APP_CHIP8) chip8_free();
 }
 
 void apps_extra_draw(int id, int cx, int cy, int cw, int ch) {
@@ -279,10 +301,26 @@ void apps_extra_draw(int id, int cx, int cy, int cw, int ch) {
             else snprintf(buf, sizeof(buf), "Dist: --- (timeout)");
             gfx_text(cx + 12, cy + 42, buf, COL_CYAN, 0, true);
         }
+    } else if (id == APP_DOOM) {
+        doom_draw(cx, cy, cw, ch);
+    } else if (id == APP_ARCADE) {
+        arcade_draw(cx, cy, cw, ch);
+    } else if (id == APP_RENDER3D) {
+        render3d_draw(cx, cy, cw, ch);
+    } else if (id == APP_MEDIA) {
+        media_draw(cx, cy, cw, ch);
+    } else if (id == APP_SMARTHOME) {
+        smarthome_draw(cx, cy, cw, ch);
+    } else if (id == APP_GPS) {
+        gps_draw(cx, cy, cw, ch);
+    } else if (id == APP_CHIP8) {
+        chip8_draw(cx, cy, cw, ch);
+    } else if (id == APP_REWIND) {
+        rewind_draw(cx, cy, cw, ch);
     }
 }
 
-void apps_extra_click(int id, int cx, int cy, int cw, int ch, int mx, int my) {
+bool apps_extra_click(int id, int cx, int cy, int cw, int ch, int mx, int my) {
     if (id == APP_RGBLED) {
         for (int i = 0; i < 3; i++) {
             int ry = cy + 18 + i * 20;
@@ -343,7 +381,24 @@ void apps_extra_click(int id, int cx, int cy, int cw, int ch, int mx, int my) {
             if (mx < cx + 50) { sensors_scan_i2c(); vdisp_beep(800, 35); }
             else if (mx < cx + 120) { sensors_set_i2c_pair((sensors_get_i2c_pair() + 1) % 4); }
         }
+    } else if (id == APP_DOOM) {
+        doom_click(cx, cy, cw, ch, mx, my);
+    } else if (id == APP_ARCADE) {
+        return arcade_click(cx, cy, cw, ch, mx, my);
+    } else if (id == APP_RENDER3D) {
+        render3d_click(cx, cy, cw, ch, mx, my);
+    } else if (id == APP_MEDIA) {
+        media_click(cx, cy, cw, ch, mx, my);
+    } else if (id == APP_SMARTHOME) {
+        smarthome_click(cx, cy, cw, ch, mx, my);
+    } else if (id == APP_GPS) {
+        gps_click(cx, cy, cw, ch, mx, my);
+    } else if (id == APP_CHIP8) {
+        chip8_click(cx, cy, cw, ch, mx, my);
+    } else if (id == APP_REWIND) {
+        rewind_click(cx, cy, cw, ch, mx, my);
     }
+    return false;
 }
 
 bool apps_extra_key(int id, uint8_t ch) {
@@ -372,6 +427,18 @@ bool apps_extra_key(int id, uint8_t ch) {
         if ((ch == 0x11 || ch == 'w') && s_pong_py > 4) s_pong_py -= 6;
         if ((ch == 0x12 || ch == 's') && s_pong_py < 70) s_pong_py += 6;
         return true;
+    } else if (id == APP_DOOM) {
+        return doom_key(ch);
+    } else if (id == APP_ARCADE) {
+        return arcade_key(ch);
+    } else if (id == APP_RENDER3D) {
+        return render3d_key(ch);
+    } else if (id == APP_MEDIA) {
+        return media_key(ch);
+    } else if (id == APP_CHIP8) {
+        return chip8_key(ch);
+    } else if (id == APP_REWIND) {
+        return rewind_key(ch);
     }
     return false;
 }
@@ -447,5 +514,12 @@ bool apps_extra_tick(int active_id) {
         }
         dirty = true;
     }
+    if (active_id == APP_DOOM && doom_tick()) dirty = true;
+    if (active_id == APP_RENDER3D && render3d_tick()) dirty = true;
+    if (active_id == APP_MEDIA && media_tick()) dirty = true;
+    if (active_id == APP_SMARTHOME && smarthome_tick()) dirty = true;
+    if (active_id == APP_GPS && gps_tick()) dirty = true;
+    if (active_id == APP_CHIP8 && chip8_tick()) dirty = true;
+    if (active_id == APP_REWIND && rewind_tick()) dirty = true;
     return dirty;
 }

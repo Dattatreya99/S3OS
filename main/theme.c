@@ -70,24 +70,26 @@ static bool s_sound_on = true;
 static int s_auto_sleep = 0; // 0=Off, 30, 60, 120
 static bool s_pin_on = false;
 static char s_pin_code[8] = "1234";
+static int  s_wallpaper = 0; // 0=Grid, 1=Sunset, 2=Stars
 
 static void save_cfg(void) {
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%d %d %d %d %s", s_theme_idx, s_sound_on ? 1 : 0, s_auto_sleep, s_pin_on ? 1 : 0, s_pin_code);
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%d %d %d %d %s %d", s_theme_idx, s_sound_on ? 1 : 0, s_auto_sleep, s_pin_on ? 1 : 0, s_pin_code, s_wallpaper);
     fs_write("theme.cfg", buf, strlen(buf));
 }
 
 void theme_init(void) {
-    char buf[32];
+    char buf[40];
     if (fs_read("theme.cfg", buf, sizeof(buf)) > 0) {
-        int ti = 0, sn = 1, sl = 0, pn = 0;
+        int ti = 0, sn = 1, sl = 0, pn = 0, wp = 0;
         char pc[8] = "1234";
-        if (sscanf(buf, "%d %d %d %d %7s", &ti, &sn, &sl, &pn, pc) >= 1) {
+        if (sscanf(buf, "%d %d %d %d %7s %d", &ti, &sn, &sl, &pn, pc, &wp) >= 1) {
             if (ti >= 0 && ti < THEME_COUNT) s_theme_idx = ti;
             s_sound_on = (sn != 0);
             s_auto_sleep = sl;
             s_pin_on = (pn != 0);
             if (strlen(pc) == 4) snprintf(s_pin_code, sizeof(s_pin_code), "%s", pc);
+            if (wp >= 0 && wp < 3) s_wallpaper = wp;
         }
     }
 }
@@ -129,5 +131,12 @@ const char *theme_get_pin(void) { return s_pin_code; }
 void theme_set_pin(const char *pin4, bool persist) {
     if (!pin4 || strlen(pin4) != 4) return;
     snprintf(s_pin_code, sizeof(s_pin_code), "%s", pin4);
+    if (persist) save_cfg();
+}
+
+int theme_wallpaper(void) { return s_wallpaper; }
+
+void theme_cycle_wallpaper(bool persist) {
+    s_wallpaper = (s_wallpaper + 1) % 3;
     if (persist) save_cfg();
 }

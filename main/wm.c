@@ -1,4 +1,5 @@
 #include "wm.h"
+#include "esp_attr.h"
 #include "gfx.h"
 #include "hal_disp.h"
 #include "vdisp.h"
@@ -6,6 +7,7 @@
 #include "js.h"
 #include "apps.h"
 #include "apps_extra.h"
+#include "rewind.h"
 #include "hw_extras.h"
 #include "web_srv.h"
 #include "theme.h"
@@ -16,6 +18,7 @@
 #include "esp_sleep.h"
 #include "esp_wifi.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdio.h>
@@ -36,8 +39,35 @@ typedef struct {
     int ox, oy, ow, oh;
 } win_t;
 
-static win_t s_wins[MAX_WINDOWS];
+EXT_RAM_BSS_ATTR static win_t s_wins[MAX_WINDOWS];
 static int s_win_count = 0;
+
+typedef struct {
+    uint32_t magic;
+    int count;
+    struct { uint8_t id; int16_t x, y, w, h; uint8_t min; } w[MAX_WINDOWS];
+} rtc_session_t;
+
+RTC_DATA_ATTR static rtc_session_t s_rtc_sess;
+static uint32_t s_last_render_ms = 0;
+static uint64_t s_shed_ms = 0;
+
+static void save_rtc_session(void) {
+    s_rtc_sess.magic = 0x53334F53;
+    int c = 0;
+    for (int i = 0; i < s_win_count && c < MAX_WINDOWS; i++) {
+        if (s_wins[i].open) {
+            s_rtc_sess.w[c].id = (uint8_t)s_wins[i].id;
+            s_rtc_sess.w[c].x = (int16_t)s_wins[i].x;
+            s_rtc_sess.w[c].y = (int16_t)s_wins[i].y;
+            s_rtc_sess.w[c].w = (int16_t)s_wins[i].w;
+            s_rtc_sess.w[c].h = (int16_t)s_wins[i].h;
+            s_rtc_sess.w[c].min = s_wins[i].minimized ? 1 : 0;
+            c++;
+        }
+    }
+    s_rtc_sess.count = c;
+}
 static bool s_start_open = false;
 static bool s_screensaver = false;
 static bool s_sleeping = false;
@@ -75,7 +105,8 @@ static const char *app_name(app_id_t id) {
         "Browser", "Devices", "RGB LED", "Oscope",
         "UART1", "MeshChat", "Vault", "Tetris",
         "Pong", "Timer", "Bench", "Music",
-        "BMP View", "Sensors"
+        "BMP View", "Sensors", "Doom", "Arcade", "Render3D", "Media", "SmartHome",
+        "GPS Map", "CHIP-8", "TimeTrvl"
     };
     return (id < APP_COUNT) ? names[id] : "App";
 }
@@ -150,8 +181,17 @@ static void open_or_focus_app(app_id_t id) {
     else if (id == APP_PONG)     { w.x = 76;  w.y = 34; w.w = 152; w.h = 122; }
     else if (id == APP_BMP)      { w.x = 66;  w.y = 24; w.w = 172; w.h = 142; }
     else if (id == APP_SENSORS)  { w.x = 60;  w.y = 24; w.w = 172; w.h = 128; }
+    else if (id == APP_DOOM)     { w.x = 40;  w.y = 12; w.w = 240; w.h = 180; }
+    else if (id == APP_ARCADE)   { w.x = 72;  w.y = 26; w.w = 176; w.h = 152; }
+    else if (id == APP_RENDER3D) { w.x = 40;  w.y = 12; w.w = 240; w.h = 180; }
+    else if (id == APP_MEDIA)    { w.x = 90;  w.y = 28; w.w = 260; w.h = 190; }
+    else if (id == APP_SMARTHOME){ w.x = 120; w.y = 32; w.w = 220; w.h = 160; }
+    else if (id == APP_GPS)      { w.x = 90;  w.y = 26; w.w = 240; w.h = 176; }
+    else if (id == APP_CHIP8)    { w.x = 100; w.y = 28; w.w = 220; w.h = 156; }
+    else if (id == APP_REWIND)   { w.x = 76;  w.y = 18; w.w = 260; w.h = 216; }
     else                         { w.x = 76;  w.y = 44; w.w = 160; w.h = 122; }
     s_wins[s_win_count++] = w;
+    save_rtc_session();
     s_needs_redraw = true;
 }
 
@@ -201,10 +241,28 @@ static void restore_cursor_bg(void) {
 
 static void render_desktop(void) {
     const theme_t *th = theme_get();
-    gfx_fill_rect(0, 0, SCREEN_W, SCREEN_H - TASKBAR_H, th->bg);
-    for (int x = 0; x < SCREEN_W; x += 24) gfx_vline(x, 0, SCREEN_H - TASKBAR_H, th->bg_grid);
-    for (int y = 0; y < SCREEN_H - TASKBAR_H; y += 24) gfx_hline(0, y, SCREEN_W, th->bg_grid);
-    gfx_text(52, 208, "S3OS v0.4 // N16R8", th->bg_grid, 0, true);
+    int wp = theme_wallpaper();
+    int dh = SCREEN_H - TASKBAR_H;
+    if (wp == 1) {
+        for (int y = 0; y < dh; y += 2) {
+            uint8_t r = (uint8_t)(20 + (y * 120) / dh);
+            uint8_t g = (uint8_t)(16 + (y * 45) / dh);
+            uint8_t b = (uint8_t)(65 - (y * 35) / dh);
+            gfx_fill_rect(0, y, SCREEN_W, 2, RGB565(r, g, b));
+        }
+    } else if (wp == 2) {
+        gfx_fill_rect(0, 0, SCREEN_W, dh, RGB565(8, 10, 22));
+        for (int i = 0; i < 48; i++) {
+            int sx = (i * 73 + 19) % SCREEN_W;
+            int sy = (i * 41 + 11) % dh;
+            gfx_pixel(sx, sy, (i & 3) == 0 ? COL_CYAN : COL_WHITE);
+        }
+    } else {
+        gfx_fill_rect(0, 0, SCREEN_W, dh, th->bg);
+        for (int x = 0; x < SCREEN_W; x += 24) gfx_vline(x, 0, dh, th->bg_grid);
+        for (int y = 0; y < dh; y += 24) gfx_hline(0, y, SCREEN_W, th->bg_grid);
+    }
+    gfx_text(52, SCREEN_H - TASKBAR_H - 14, "S3OS v2 // N16R8", th->bg_grid, 0, true);
 
     // Desktop Icons
     for (int i = 0; i < 5; i++) {
@@ -249,19 +307,19 @@ static void render_desktop(void) {
         gfx_reset_clip();
     }
 
-    // Start Menu + Power Row (8 rows x 3 cols)
+    // Start Menu + Power Row (12 rows x 3 cols)
     if (s_start_open) {
-        int rows = 8;
+        int rows = 12;
         int mh = rows * 14 + 24;
         int my = SCREEN_H - TASKBAR_H - mh;
         gfx_fill_rect(2, my, 214, mh, th->taskbar);
         gfx_draw_rect(2, my, 214, mh, th->accent);
-        for (int i = 0; i < 24; i++) {
+        for (int i = 0; i < 33; i++) {
             int col = i / rows, row = i % rows;
             app_id_t aid = (app_id_t)(i < 11 ? i : i + 1); // skip VM Gfx in menu
             gfx_text(8 + col * 70, my + 5 + row * 14, app_name(aid), th->text, 0, true);
         }
-        gfx_text(8 + 2 * 70, my + 5 + 7 * 14, "ScrSaver", COL_YELLOW, 0, true);
+        gfx_text(8 + 2 * 70, my + 5 + 9 * 14, "ScrSaver", COL_YELLOW, 0, true);
 
         int py = my + mh - 18;
         gfx_hline(5, py - 2, 208, th->win_border);
@@ -358,12 +416,29 @@ static void render_lock_screen(void) {
 }
 
 void wm_init(void) {
+    setenv("TZ", "IST-5:30", 1);
+    tzset();
     gpio_set_direction(GPIO_NUM_0, GPIO_MODE_INPUT);
     gpio_set_pull_mode(GPIO_NUM_0, GPIO_PULLUP_ONLY);
     apps_init(open_or_focus_app, os_power_action);
     apps_screensaver_init();
-    open_or_focus_app(APP_SYSMON);
-    open_or_focus_app(APP_TERMINAL);
+    if (s_rtc_sess.magic == 0x53334F53 && s_rtc_sess.count > 0 && s_rtc_sess.count <= MAX_WINDOWS) {
+        for (int i = 0; i < s_rtc_sess.count; i++) {
+            app_id_t aid = (app_id_t)s_rtc_sess.w[i].id;
+            if (aid < APP_COUNT && aid != APP_VMGFX) {
+                open_or_focus_app(aid);
+                if (s_win_count > 0) {
+                    win_t *w = &s_wins[s_win_count - 1];
+                    w->x = s_rtc_sess.w[i].x; w->y = s_rtc_sess.w[i].y;
+                    w->w = s_rtc_sess.w[i].w; w->h = s_rtc_sess.w[i].h;
+                    w->minimized = (s_rtc_sess.w[i].min != 0);
+                }
+            }
+        }
+    } else {
+        open_or_focus_app(APP_SYSMON);
+        open_or_focus_app(APP_TERMINAL);
+    }
     s_locked = theme_pin_enabled();
     s_last_activity_ms = (uint64_t)(esp_timer_get_time() / 1000ULL);
     s_needs_redraw = true;
@@ -433,7 +508,15 @@ void wm_handle_input(const input_event_t *evt) {
             bool right_down = (s_mbtn & 2) && !(prev & 2);
             bool left_up    = !(s_mbtn & 1) && (prev & 1);
 
-            if (left_up) { s_dragging = false; s_sketch_dragging = false; }
+            if (left_up) {
+                if (s_dragging && s_win_count > 0) {
+                    win_t *top = &s_wins[s_win_count - 1];
+                    if (s_mx < 8) { top->x = 0; top->y = 0; top->w = SCREEN_W / 2; top->h = SCREEN_H - TASKBAR_H; s_needs_redraw = true; }
+                    else if (s_mx > SCREEN_W - 8) { top->x = SCREEN_W / 2; top->y = 0; top->w = SCREEN_W / 2; top->h = SCREEN_H - TASKBAR_H; s_needs_redraw = true; }
+                    save_rtc_session();
+                }
+                s_dragging = false; s_sketch_dragging = false;
+            }
 
             if (left_down || right_down) {
                 if (s_sleeping)    { s_sleeping = false; s_locked = theme_pin_enabled(); s_pin_len = 0; s_pin_in[0] = '\0'; s_needs_redraw = true; vdisp_beep(620, 40); return; }
@@ -459,9 +542,9 @@ void wm_handle_input(const input_event_t *evt) {
                     s_needs_redraw = true;
                 }
 
-                // Start menu hit-test (8x3)
+                // Start menu hit-test (12x3)
                 if (s_start_open && left_down) {
-                    int rows = 8, mh = rows * 14 + 24, my = SCREEN_H - TASKBAR_H - mh;
+                    int rows = 12, mh = rows * 14 + 24, my = SCREEN_H - TASKBAR_H - mh;
                     if (s_mx >= 2 && s_mx < 216 && s_my >= my && s_my < SCREEN_H - TASKBAR_H) {
                         int py = my + mh - 18;
                         if (s_my >= py) {
@@ -473,10 +556,10 @@ void wm_handle_input(const input_event_t *evt) {
                         int col = (s_mx - 4) / 70;
                         int row = (s_my - (my + 2)) / 14;
                         int idx = col * rows + row;
-                        if (idx >= 0 && idx < 24) {
+                        if (idx >= 0 && idx < 33) {
                             app_id_t aid = (app_id_t)(idx < 11 ? idx : idx + 1);
                             open_or_focus_app(aid);
-                        } else if (idx == 24) {
+                        } else if (idx == 33) {
                             s_start_open = false; s_screensaver = true; s_needs_redraw = true;
                         }
                         return;
@@ -535,7 +618,7 @@ void wm_handle_input(const input_event_t *evt) {
                         s_needs_redraw = true;
 
                         if (left_down) {
-                            if (s_mx >= top->x + top->w - 13 && s_my < top->y + TITLEBAR_H) { top->open = false; return; }
+                            if (s_mx >= top->x + top->w - 13 && s_my < top->y + TITLEBAR_H) { top->open = false; apps_on_close(top->id); save_rtc_session(); return; }
                             if (s_mx >= top->x + top->w - 25 && s_my < top->y + TITLEBAR_H) {
                                 if (!top->maximized) {
                                     top->ox = top->x; top->oy = top->y; top->ow = top->w; top->oh = top->h;
@@ -636,22 +719,31 @@ void wm_tick(void) {
             if (vm_load_pkg(rname, NULL)) open_or_focus_app(APP_VMGFX);
         }
     }
-    if (top >= 0 && s_wins[top].id == APP_VMGFX) {
-        if (js_tick() || vm_pkg_tick()) s_needs_redraw = true;
+    // AGC-style Priority Load-Shedding: throttle heavy background ticks if SRAM < 40KB or render > 45ms
+    bool shed = (s_last_render_ms > 45) || (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 40960);
+    if (!shed || (now - s_shed_ms >= 250)) {
+        if (shed) s_shed_ms = now;
+        if (top >= 0 && s_wins[top].id == APP_VMGFX) {
+            if (js_tick() || vm_pkg_tick()) s_needs_redraw = true;
+        }
+        if (top >= 0 && s_wins[top].id == APP_SNAKE && apps_tick()) s_needs_redraw = true;
+        if (apps_extra_tick(top >= 0 ? s_wins[top].id : -1)) s_needs_redraw = true;
     }
-    if (top >= 0 && s_wins[top].id == APP_SNAKE && apps_tick()) s_needs_redraw = true;
-    if (apps_extra_tick(top >= 0 ? s_wins[top].id : -1)) s_needs_redraw = true;
     if (now - s_last_tick_ms >= 1000) { s_last_tick_ms = now; s_needs_redraw = true; }
 }
 
 void wm_render_if_needed(void) {
     if (s_needs_redraw) {
+        uint64_t t0 = (uint64_t)(esp_timer_get_time() / 1000ULL);
         s_needs_redraw = false; s_cursor_dirty = false;
         if (s_sleeping) render_sleep_screen();
         else if (s_locked) render_lock_screen();
         else if (s_screensaver) apps_screensaver_draw();
         else render_desktop();
         hal_disp_flush();
+        int top = top_visible_win();
+        if (!s_sleeping && !s_locked && !s_screensaver) rewind_capture_tick(top >= 0 ? s_wins[top].id : -1);
+        s_last_render_ms = (uint32_t)((uint64_t)(esp_timer_get_time() / 1000ULL) - t0);
     } else if (s_cursor_dirty && !s_screensaver && !s_sleeping) {
         s_cursor_dirty = false;
         restore_cursor_bg();

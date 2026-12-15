@@ -24,6 +24,7 @@ typedef struct {
 bool vdisp_init(void);
 void vdisp_flush(void);
 void vdisp_beep(uint16_t freq_hz, uint16_t dur_ms);
+void vdisp_send_pcm(const int16_t *samples, uint16_t count, uint16_t sample_rate);
 void vdisp_http_request(const char *url);
 void vdisp_web_gfx_request(const char *url);
 void vdisp_send_file_pull(const char *name, const char *data, uint16_t len);

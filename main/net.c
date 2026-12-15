@@ -10,6 +10,7 @@
 #include "esp_https_ota.h"
 #include "esp_crt_bundle.h"
 #include "esp_timer.h"
+#include "esp_attr.h"
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
 #include <string.h>
@@ -22,7 +23,7 @@ static bool s_scanning = false;
 static bool s_connected = false;
 static bool s_sntp_started = false;
 static char s_ip_str[20] = "0.0.0.0";
-static net_ap_t s_aps[NET_MAX_APS];
+EXT_RAM_BSS_ATTR static net_ap_t s_aps[NET_MAX_APS];
 static int s_ap_count = 0;
 
 static void wifi_evt_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {

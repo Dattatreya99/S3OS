@@ -7,15 +7,17 @@
 #include "vdisp.h"
 #include "driver/gpio.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "esp_attr.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
 #include <math.h>
 
-#define JS_MAX_VARS 32
-#define JS_MAX_FUNCS 8
-#define JS_SRC_MAX 2048
+#define JS_MAX_VARS 48
+#define JS_MAX_FUNCS 12
+#define JS_SRC_MAX 4096
 
 typedef struct {
     char name[16];
@@ -28,16 +30,44 @@ typedef struct {
     int body_len;
 } js_func_t;
 
-static char s_src[JS_SRC_MAX];
+typedef struct {
+    char src[JS_SRC_MAX];
+    js_var_t vars[JS_MAX_VARS];
+    int var_cnt;
+    js_func_t funcs[JS_MAX_FUNCS];
+    int func_cnt;
+    int32_t arr[4][64];
+    bool allow_hw;
+    bool faulted;
+    char fault_msg[32];
+} js_sandbox_t;
+
+static js_sandbox_t *s_sb = NULL;
 static char s_title[24] = "JS App";
 static bool s_active = false;
 static uint64_t s_last_ms = 0;
 static js_print_fn s_out = NULL;
 
-static js_var_t s_vars[JS_MAX_VARS];
-static int s_var_cnt = 0;
-static js_func_t s_funcs[JS_MAX_FUNCS];
-static int s_func_cnt = 0;
+#define s_src      (s_sb->src)
+#define s_vars     (s_sb->vars)
+#define s_var_cnt  (s_sb->var_cnt)
+#define s_funcs    (s_sb->funcs)
+#define s_func_cnt (s_sb->func_cnt)
+#define s_arr      (s_sb->arr)
+
+static void js_rect(int x, int y, int w, int h, uint16_t c);
+static void js_text(int x, int y, const char *s, uint16_t col);
+
+static void js_fault(const char *msg) {
+    if (!s_sb || s_sb->faulted) return;
+    s_sb->faulted = true;
+    snprintf(s_sb->fault_msg, sizeof(s_sb->fault_msg), "%s", msg);
+    js_rect(8, 34, VM_GFX_W - 16, 44, RGB565(120, 15, 15));
+    js_text(16, 40, "SANDBOX FAULT:", COL_YELLOW);
+    js_text(16, 54, s_sb->fault_msg, COL_WHITE);
+    js_text(16, 66, "Halted safely.", COL_CYAN);
+    vdisp_beep(180, 90);
+}
 
 static const uint16_t s_pal[8] = {
     COL_BLACK, COL_WHITE, COL_RED, COL_GREEN,
@@ -52,6 +82,47 @@ static void js_px(int x, int y, uint16_t c) {
     uint16_t *fb = vm_canvas();
     if (!fb || x < 0 || x >= VM_GFX_W || y < 0 || y >= VM_GFX_H) return;
     fb[y * VM_GFX_W + x] = c;
+}
+
+static void js_tri3d(float sx0, float sy0, float sx1, float sy1, float sx2, float sy2, uint16_t col) {
+    int minx = (int)fminf(sx0, fminf(sx1, sx2)), maxx = (int)ceilf(fmaxf(sx0, fmaxf(sx1, sx2)));
+    int miny = (int)fminf(sy0, fminf(sy1, sy2)), maxy = (int)ceilf(fmaxf(sy0, fmaxf(sy1, sy2)));
+    if (minx < 0) minx = 0;
+    if (maxx >= VM_GFX_W) maxx = VM_GFX_W - 1;
+    if (miny < 0) miny = 0;
+    if (maxy >= VM_GFX_H) maxy = VM_GFX_H - 1;
+    float area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
+    if (area <= 0.5f) return; // backface cull
+    float inv = 1.0f / area;
+    for (int y = miny; y <= maxy; y++) {
+        float fy = y + 0.5f;
+        for (int x = minx; x <= maxx; x++) {
+            float fx = x + 0.5f;
+            float w0 = ((sx1 - fx) * (sy2 - fy) - (sy1 - fy) * (sx2 - fx)) * inv;
+            float w1 = ((sx2 - fx) * (sy0 - fy) - (sy2 - fy) * (sx0 - fx)) * inv;
+            if (w0 >= 0.0f && w1 >= 0.0f && (w0 + w1) <= 1.0f) js_px(x, y, col);
+        }
+    }
+}
+
+static void js_box3d(float cx, float cy, float cz, float sz, float ry_deg, uint16_t base_col) {
+    static const float v[8][3] = {{-1,-1,-1},{1,-1,-1},{1,1,-1},{-1,1,-1},{-1,-1,1},{1,-1,1},{1,1,1},{-1,1,1}};
+    static const uint8_t f[12][3] = {{0,2,1},{0,3,2},{4,5,6},{4,6,7},{0,1,5},{0,5,4},{2,3,7},{2,7,6},{1,2,6},{1,6,5},{3,0,4},{3,4,7}};
+    float ry = ry_deg * 0.01745329f, c = cosf(ry), s = sinf(ry);
+    float px[8], py[8];
+    for (int i = 0; i < 8; i++) {
+        float lx = v[i][0] * sz, ly = v[i][1] * sz, lz = v[i][2] * sz;
+        float wx = cx + lx * c + lz * s, wy = cy + ly, wz = cz - lx * s + lz * c + 3.8f;
+        if (wz < 0.5f) wz = 0.5f;
+        px[i] = VM_GFX_W * 0.5f + (wx / wz) * 90.0f;
+        py[i] = VM_GFX_H * 0.5f - (wy / wz) * 90.0f;
+    }
+    uint8_t br = ((base_col >> 11) & 0x1F) * 8, bg = ((base_col >> 5) & 0x3F) * 4, bb = (base_col & 0x1F) * 8;
+    for (int i = 0; i < 12; i++) {
+        float sh = 0.55f + 0.45f * ((i / 2) % 3 == 0 ? 1.0f : ((i / 2) % 3 == 1 ? 0.7f : 0.45f));
+        js_tri3d(px[f[i][0]], py[f[i][0]], px[f[i][1]], py[f[i][1]], px[f[i][2]], py[f[i][2]],
+                 RGB565((uint8_t)(br * sh), (uint8_t)(bg * sh), (uint8_t)(bb * sh)));
+    }
 }
 
 static void js_rect(int x, int y, int w, int h, uint16_t c) {
@@ -163,6 +234,7 @@ static int32_t eval_primary(const char **pp, const char *end) {
             else if (strcmp(id, "circle") == 0) js_circle(args[0], args[1], args[2], js_col(args[3]));
             else if (strcmp(id, "line") == 0) js_line(args[0], args[1], args[2], args[3], js_col(args[4]));
             else if (strcmp(id, "pixel") == 0) js_px(args[0], args[1], js_col(args[2]));
+            else if (strcmp(id, "box3d") == 0) js_box3d(args[0] * 0.1f, args[1] * 0.1f, args[2] * 0.1f, args[3] * 0.1f, (float)args[4], js_col(args[5]));
             else if (strcmp(id, "text") == 0) {
                 char buf[48];
                 if (str_arg[0]) snprintf(buf, sizeof(buf), "%s", str_arg);
@@ -172,10 +244,22 @@ static int32_t eval_primary(const char **pp, const char *end) {
             else if (strcmp(id, "sin") == 0) return (int32_t)(sinf(args[0] * 0.01745329f) * 100.0f);
             else if (strcmp(id, "cos") == 0) return (int32_t)(cosf(args[0] * 0.01745329f) * 100.0f);
             else if (strcmp(id, "rand") == 0) return args[0] > 0 ? (rand() % args[0]) : 0;
+            else if (strcmp(id, "abs") == 0) return args[0] < 0 ? -args[0] : args[0];
+            else if (strcmp(id, "arr") == 0) {
+                if (args[0] < 0 || args[0] >= 4 || args[1] < 0 || args[1] >= 64) { js_fault("OOB arr read"); return 0; }
+                return s_arr[args[0]][args[1]];
+            }
+            else if (strcmp(id, "aset") == 0) {
+                if (args[0] < 0 || args[0] >= 4 || args[1] < 0 || args[1] >= 64) { js_fault("OOB arr write"); return 0; }
+                s_arr[args[0]][args[1]] = args[2]; return args[2];
+            }
             else if (strcmp(id, "millis") == 0) return (int32_t)(esp_timer_get_time() / 1000ULL);
             else if (strcmp(id, "adc") == 0) { uint16_t m[6]; sensors_read_adc_mv(m); return m[2]; }
             else if (strcmp(id, "beep") == 0) vdisp_beep((uint16_t)args[0], (uint16_t)args[1]);
-            else if (strcmp(id, "pin") == 0) { gpio_set_direction(args[0], GPIO_MODE_OUTPUT); gpio_set_level(args[0], args[1] ? 1 : 0); }
+            else if (strcmp(id, "pin") == 0) {
+                if (!s_sb->allow_hw) { js_fault("PERM: pin denied"); return 0; }
+                gpio_set_direction(args[0], GPIO_MODE_OUTPUT); gpio_set_level(args[0], args[1] ? 1 : 0);
+            }
             else if (strcmp(id, "print") == 0 && s_out) {
                 char buf[48];
                 if (str_arg[0]) snprintf(buf, sizeof(buf), "%s", str_arg);
@@ -240,7 +324,8 @@ static const char *find_matching_brace(const char *p, const char *end) {
 }
 
 static void exec_block(const char *p, const char *end, int *steps) {
-    while (p < end && (*steps)++ < 600) {
+    while (p < end && s_sb && !s_sb->faulted) {
+        if ((*steps)++ >= 2500) { js_fault("CPU step limit"); break; }
         p = skip_ws(p, end);
         if (p >= end) break;
 
@@ -356,10 +441,13 @@ static bool call_func(const char *name) {
 }
 
 bool js_load_file(const char *filename, js_print_fn out) {
-    if (fs_read(filename, s_src, sizeof(s_src)) < 0) return false;
+    if (!s_sb) s_sb = heap_caps_malloc(sizeof(js_sandbox_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_sb) s_sb = malloc(sizeof(js_sandbox_t));
+    if (!s_sb) return false;
+    memset(s_sb, 0, sizeof(js_sandbox_t));
+    if (fs_read(filename, s_src, JS_SRC_MAX) < 0) { free(s_sb); s_sb = NULL; return false; }
     s_out = out;
-    s_var_cnt = 0;
-    s_func_cnt = 0;
+    s_sb->allow_hw = (strstr(s_src, "//PERM:HW") != NULL);
     snprintf(s_title, sizeof(s_title), "%.18s", filename);
     if (strncmp(s_src, "//NAME:", 7) == 0) {
         const char *ns = s_src + 7;
@@ -383,11 +471,14 @@ bool js_load_file(const char *filename, js_print_fn out) {
 }
 
 bool js_active(void) { return s_active; }
-void js_close(void) { s_active = false; }
+void js_close(void) {
+    s_active = false;
+    if (s_sb) { free(s_sb); s_sb = NULL; }
+}
 const char *js_app_name(void) { return s_title; }
 
 bool js_tick(void) {
-    if (!s_active) return false;
+    if (!s_active || !s_sb || s_sb->faulted) return false;
     uint64_t now = (uint64_t)(esp_timer_get_time() / 1000ULL);
     if (now - s_last_ms < 33) return false; // ~30 FPS animation tick
     s_last_ms = now;
@@ -397,12 +488,14 @@ bool js_tick(void) {
 }
 
 void js_click(int x, int y) {
+    if (!s_sb || s_sb->faulted) return;
     find_var("mx", true)->val = x;
     find_var("my", true)->val = y;
     call_func("onClick");
 }
 
 void js_key(uint8_t ch) {
+    if (!s_sb || s_sb->faulted) return;
     find_var("key", true)->val = ch;
     call_func("onKey");
 }

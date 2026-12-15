@@ -14,8 +14,8 @@ import pygame
 import serial
 
 PORT = sys.argv[1] if len(sys.argv) > 1 else "COM26"
-W, H = 320, 240
-SCALE = 3
+W, H = 480, 320
+SCALE = 2
 
 MAGIC = b"\xAA\x55"
 CMD_RECT_RLE  = 0x01
@@ -23,6 +23,7 @@ CMD_BEEP      = 0x02
 CMD_HTTP_REQ  = 0x03
 CMD_FILE_PULL = 0x04
 CMD_WEB_GFX   = 0x05
+CMD_PCM_AUDIO = 0x06
 
 EVT_MOUSE_MOVE = 1
 EVT_MOUSE_BTN  = 2
@@ -44,6 +45,22 @@ def play_beep(freq: int, dur_ms: int) -> None:
     stereo = np.column_stack((wave, wave))
     snd = pygame.sndarray.make_sound(stereo)
     snd.play()
+
+
+def play_pcm(pcm_bytes: bytes, rate: int) -> None:
+    if not pcm_bytes or not pygame.mixer.get_init():
+        return
+    samples = np.frombuffer(pcm_bytes, dtype=np.int16)
+    if rate > 0 and rate != 22050 and len(samples) > 1:
+        new_len = max(1, int(len(samples) * 22050 / rate))
+        samples = np.interp(np.linspace(0, len(samples) - 1, new_len), np.arange(len(samples)), samples).astype(np.int16)
+    stereo = np.column_stack((samples, samples))
+    snd = pygame.sndarray.make_sound(stereo)
+    ch = pygame.mixer.Channel(0)
+    if ch.get_busy():
+        ch.queue(snd)
+    else:
+        ch.play(snd)
 
 
 def decode_rle_to_rgb888(data: bytes, expected_pixels: int) -> np.ndarray:
@@ -166,7 +183,9 @@ def fetch_web_gfx_worker(ser: serial.Serial, url: str) -> None:
         rgb565 = ((arr[:, :, 0] >> 3) << 11) | ((arr[:, :, 1] >> 2) << 5) | (arr[:, :, 2] >> 3)
         raw = rgb565.astype("<u2").tobytes()
         pkt = struct.pack("<BBBHH", 0xAA, 0x55, EVT_WEB_IMG, 240, 128) + raw
-        ser.write(pkt)
+        for off in range(0, len(pkt), 1024):
+            ser.write(pkt[off:off + 1024])
+            time.sleep(0.002)
     except Exception as e:
         print("WebGfx error:", e)
 
@@ -272,6 +291,23 @@ def reader_thread(ser: serial.Serial, fb_rgb: np.ndarray, lock: threading.Lock,
                     with open(outp, "wb") as f:
                         f.write(fdata)
                     print(f"Pulled /fs/{fname} ({dlen} B) -> {outp}")
+                else:
+                    del buf[:2]
+                continue
+
+            if cmd == CMD_PCM_AUDIO:
+                if len(buf) < 7:
+                    break
+                rate, blen = struct.unpack_from("<HH", buf, 3)
+                if blen > 2048:
+                    del buf[:2]
+                    continue
+                if len(buf) < 9 + blen:
+                    break
+                if buf[7 + blen] == 0x55 and buf[8 + blen] == 0xAA:
+                    pcm = bytes(buf[7:7 + blen])
+                    del buf[:9 + blen]
+                    play_pcm(pcm, rate)
                 else:
                     del buf[:2]
                 continue

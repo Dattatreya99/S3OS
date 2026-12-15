@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define FS_MAX_FILES 16
+#define FS_MAX_FILES 32
 #define FS_NAME_LEN  24
 
 typedef struct {

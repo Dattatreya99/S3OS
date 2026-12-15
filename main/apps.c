@@ -1,4 +1,5 @@
 #include "apps.h"
+#include "esp_attr.h"
 #include "apps_extra.h"
 #include "hw_extras.h"
 #include "gfx.h"
@@ -10,7 +11,9 @@
 #include "js.h"
 #include "elf_ldr.h"
 #include "theme.h"
+#include "sensors.h"
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "driver/temperature_sensor.h"
 #include "driver/i2c_master.h"
 #include "esp_flash.h"
@@ -23,6 +26,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <time.h>
 
 static app_open_fn s_open_cb = NULL;
 static app_power_fn s_power_cb = NULL;
@@ -35,17 +39,19 @@ static char s_term_buf[TERM_LINES][TERM_COLS + 1];
 static int  s_term_count = 0;
 static char s_term_in[40];
 static int  s_term_in_len = 0;
+EXT_RAM_BSS_ATTR static char s_term_hist[8][40];
+static int  s_term_hcnt = 0, s_term_hpos = 0;
 
 // --- Notepad & Shared Clipboard ---
 #define NOTE_MAX 512
 static char s_note_file[24] = "readme.txt";
-static char s_note_buf[NOTE_MAX];
+EXT_RAM_BSS_ATTR static char s_note_buf[NOTE_MAX];
 static int  s_note_len = 0;
 static char s_note_status[24] = "";
 static char s_clipboard[128] = "";
 
 // --- File Explorer ---
-static fs_entry_t s_files[FS_MAX_FILES];
+EXT_RAM_BSS_ATTR static fs_entry_t s_files[FS_MAX_FILES];
 static int s_file_count = 0;
 static int s_file_sel = 0;
 
@@ -90,6 +96,23 @@ static bool s_calc_new = true;
 // --- GPIO Studio ---
 static const int s_gpio_pins[6] = { 1, 2, 4, 5, 6, 7 };
 static uint8_t s_gpio_out[6] = { 0 };
+static int s_pwm_duty = 0; // 0, 25, 50, 75, 100% on IO4
+static bool s_pwm_init = false;
+
+static void set_pwm_io4(int pct) {
+    s_pwm_duty = pct;
+    if (!s_pwm_init) {
+        ledc_timer_config_t tc = { .speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_8_BIT,
+                                   .timer_num = LEDC_TIMER_0, .freq_hz = 5000, .clk_cfg = LEDC_AUTO_CLK };
+        ledc_timer_config(&tc);
+        ledc_channel_config_t cc = { .gpio_num = 4, .speed_mode = LEDC_LOW_SPEED_MODE, .channel = LEDC_CHANNEL_0,
+                                     .timer_sel = LEDC_TIMER_0, .duty = 0 };
+        ledc_channel_config(&cc);
+        s_pwm_init = true;
+    }
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, (uint32_t)((pct * 255) / 100));
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+}
 
 // --- Starfield ---
 #define NUM_STARS 48
@@ -297,9 +320,140 @@ static void term_exec(const char *cmd) {
     term_print(line);
 
     if (strcmp(cmd, "help") == 0) {
-        term_print("ls, cat, rm, run, mem, ps");
-        term_print("wifi, ping <h>, http <h>");
-        term_print("clear, echo, reboot");
+        term_print("apps, open <app>, mem, ps, df");
+        term_print("ls, cat, write, rm, cp, run");
+        term_print("help hw | help net | help os");
+    } else if (strcmp(cmd, "help hw") == 0) {
+        term_print("gpio <p> <0|1>, gpioread <p>");
+        term_print("pwm <pct>, rgb <r> <g> <b>");
+        term_print("adc, temp, beep <hz> <ms>");
+    } else if (strcmp(cmd, "help net") == 0) {
+        term_print("wifi, wscan, wconn <s> <p>");
+        term_print("ping <h>, http <h>, ble");
+        term_print("install <u> <f>, ota <u>");
+    } else if (strcmp(cmd, "help os") == 0) {
+        term_print("theme <0-3>, wall <0-2>, snd <0|1>");
+        term_print("setpin <4d>, uptime, time");
+        term_print("sleep, reboot, shutdown, clear");
+    } else if (strcmp(cmd, "apps") == 0) {
+        term_print("term sys files notes wifi snk");
+        term_print("mines calc gpio sketch set");
+        term_print("web dev rgb oscope uart chat");
+        term_print("vault tet pong tmr bnc mus bmp");
+        term_print("sens doom arc r3d med home");
+    } else if (strncmp(cmd, "open ", 5) == 0) {
+        static const char *k[] = {
+            "term","sys","files","notes","wifi","snk","mines","calc","gpio","sketch",
+            "set","vmgfx","web","dev","rgb","oscope","uart","chat","vault","tet",
+            "pong","tmr","bnc","mus","bmp","sens","doom","arc","r3d","med","home"
+        };
+        const char *q = cmd + 5;
+        int found = -1;
+        for (int i = 0; i < APP_COUNT; i++) {
+            if (strncasecmp(q, k[i], strlen(k[i])) == 0 || strcasecmp(q, k[i]) == 0) { found = i; break; }
+        }
+        if (found < 0) {
+            if (strcasecmp(q, "terminal") == 0) found = APP_TERMINAL;
+            else if (strcasecmp(q, "browser") == 0) found = APP_BROWSER;
+            else if (strcasecmp(q, "arcade") == 0) found = APP_ARCADE;
+            else if (strcasecmp(q, "render3d") == 0) found = APP_RENDER3D;
+            else if (strcasecmp(q, "media") == 0) found = APP_MEDIA;
+            else if (strcasecmp(q, "smarthome") == 0) found = APP_SMARTHOME;
+            else if (strcasecmp(q, "sensors") == 0) found = APP_SENSORS;
+            else if (strcasecmp(q, "settings") == 0) found = APP_SETTINGS;
+        }
+        if (found >= 0 && s_open_cb) { s_open_cb((app_id_t)found); term_print("opened."); }
+        else term_print("unknown app (try 'apps')");
+    } else if (strcmp(cmd, "df") == 0) {
+        size_t t = 0, u = 0; fs_info(&t, &u);
+        snprintf(line, sizeof(line), "FS: %u / %u KB used", (unsigned)u, (unsigned)t);
+        term_print(line);
+    } else if (strncmp(cmd, "touch ", 6) == 0) {
+        term_print(fs_write(cmd + 6, "", 0) ? "created." : "err");
+        apps_refresh_files();
+    } else if (strncmp(cmd, "write ", 6) == 0) {
+        const char *sp = strchr(cmd + 6, ' ');
+        if (!sp) term_print("use: write <file> <text>");
+        else {
+            char fn[24]; size_t l = (size_t)(sp - (cmd + 6));
+            if (l > 23) l = 23;
+            memcpy(fn, cmd + 6, l); fn[l] = '\0';
+            term_print(fs_write(fn, sp + 1, strlen(sp + 1)) ? "written." : "write err");
+            apps_refresh_files();
+        }
+    } else if (strncmp(cmd, "cp ", 3) == 0) {
+        const char *sp = strchr(cmd + 3, ' ');
+        if (!sp) term_print("use: cp <src> <dst>");
+        else {
+            char src[24], buf[512]; size_t l = (size_t)(sp - (cmd + 3));
+            if (l > 23) l = 23;
+            memcpy(src, cmd + 3, l); src[l] = '\0';
+            int n = fs_read(src, buf, sizeof(buf));
+            if (n < 0) term_print("src not found");
+            else { term_print(fs_write(sp + 1, buf, (size_t)n) ? "copied." : "cp err"); apps_refresh_files(); }
+        }
+    } else if (strncmp(cmd, "gpio ", 5) == 0) {
+        int p = 0, v = 0;
+        if (sscanf(cmd + 5, "%d %d", &p, &v) == 2) {
+            gpio_set_direction(p, GPIO_MODE_OUTPUT); gpio_set_level(p, v ? 1 : 0);
+            snprintf(line, sizeof(line), "IO%d = %d", p, v ? 1 : 0); term_print(line);
+        } else term_print("use: gpio <pin> <0|1>");
+    } else if (strncmp(cmd, "gpioread ", 9) == 0) {
+        int p = atoi(cmd + 9);
+        gpio_set_direction(p, GPIO_MODE_INPUT);
+        snprintf(line, sizeof(line), "IO%d reads %d", p, gpio_get_level(p)); term_print(line);
+    } else if (strncmp(cmd, "pwm ", 4) == 0) {
+        int pct = atoi(cmd + 4);
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        set_pwm_io4(pct);
+        snprintf(line, sizeof(line), "PWM IO4 = %d%%", pct); term_print(line);
+    } else if (strncmp(cmd, "rgb ", 4) == 0) {
+        int r = 0, g = 0, b = 0;
+        if (sscanf(cmd + 4, "%d %d %d", &r, &g, &b) == 3) {
+            hw_rgb_set((uint8_t)r, (uint8_t)g, (uint8_t)b);
+            term_print("RGB set.");
+        } else term_print("use: rgb <r> <g> <b>");
+    } else if (strncmp(cmd, "beep ", 5) == 0) {
+        int f = 800, d = 50;
+        sscanf(cmd + 5, "%d %d", &f, &d);
+        vdisp_beep((uint16_t)f, (uint16_t)d);
+    } else if (strcmp(cmd, "temp") == 0) {
+        snprintf(line, sizeof(line), "SoC Temp: %.1f C", apps_get_soc_temp());
+        term_print(line);
+    } else if (strcmp(cmd, "adc") == 0) {
+        uint16_t m[6]; sensors_read_adc_mv(m);
+        snprintf(line, sizeof(line), "ADC 1:%u 2:%u 3:%u 4:%u mV", m[0], m[1], m[2], m[3]);
+        term_print(line);
+    } else if (strcmp(cmd, "uptime") == 0) {
+        uint32_t s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
+        snprintf(line, sizeof(line), "Up: %um %us", (unsigned)(s / 60), (unsigned)(s % 60));
+        term_print(line);
+    } else if (strcmp(cmd, "time") == 0) {
+        time_t nt; struct tm tm; time(&nt); localtime_r(&nt, &tm);
+        snprintf(line, sizeof(line), "Time: %02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
+        term_print(line);
+    } else if (strncmp(cmd, "theme ", 6) == 0) {
+        theme_set(atoi(cmd + 6), true); term_print("theme updated");
+    } else if (strncmp(cmd, "wall ", 5) == 0) {
+        int w = atoi(cmd + 5) % 3;
+        while (theme_wallpaper() != w) theme_cycle_wallpaper(true);
+        term_print("wallpaper updated");
+    } else if (strncmp(cmd, "snd ", 4) == 0) {
+        theme_set_sound(atoi(cmd + 4) != 0, true); term_print("sound updated");
+    } else if (strcmp(cmd, "wscan") == 0) {
+        net_scan_start(); term_print("Wi-Fi scanning...");
+    } else if (strncmp(cmd, "wconn ", 6) == 0) {
+        const char *sp = strchr(cmd + 6, ' ');
+        if (!sp) term_print("use: wconn <ssid> <pass>");
+        else {
+            char ss[33]; size_t l = (size_t)(sp - (cmd + 6));
+            if (l > 32) l = 32;
+            memcpy(ss, cmd + 6, l); ss[l] = '\0';
+            net_connect(ss, sp + 1); term_print("Connecting Wi-Fi...");
+        }
+    } else if (strcmp(cmd, "ble") == 0) {
+        ble_scan_start(); term_print("BLE scanning...");
     } else if (strcmp(cmd, "ls") == 0) {
         apps_refresh_files();
         for (int i = 0; i < s_file_count; i++) {
@@ -467,6 +621,11 @@ float apps_get_soc_temp(void) {
     return t;
 }
 
+void apps_on_close(app_id_t id) {
+    if (id == APP_VMGFX) js_close();
+    else if (id >= APP_RGBLED) apps_extra_close(id);
+}
+
 void apps_draw(app_id_t id, int cx, int cy, int cw, int ch) {
     if (id >= APP_RGBLED) { apps_extra_draw(id, cx, cy, cw, ch); return; }
     const theme_t *th = theme_get();
@@ -526,14 +685,16 @@ void apps_draw(app_id_t id, int cx, int cy, int cw, int ch) {
         char fbuf[32]; snprintf(fbuf, sizeof(fbuf), "/fs: %u/%u KB", (unsigned)fu, (unsigned)ft);
         gfx_text(cx + 4, cy + ch - 10, fbuf, th->text_dim, 0, true);
     } else if (id == APP_NOTEPAD) {
-        gfx_fill_rect(cx + 2, cy + 2, cw - 86, 12, th->taskbar);
+        gfx_fill_rect(cx + 2, cy + 2, cw - 114, 12, th->taskbar);
         gfx_text(cx + 5, cy + 5, s_note_file, th->accent, 0, true);
-        gfx_fill_rect(cx + cw - 82, cy + 2, 22, 12, th->accent_dark);
-        gfx_text(cx + cw - 79, cy + 5, "Cp", COL_WHITE, 0, true);
-        gfx_fill_rect(cx + cw - 58, cy + 2, 22, 12, th->accent_dark);
-        gfx_text(cx + cw - 55, cy + 5, "Ps", COL_WHITE, 0, true);
-        gfx_fill_rect(cx + cw - 34, cy + 2, 30, 12, COL_GREEN);
-        gfx_text(cx + cw - 31, cy + 5, "Save", COL_BLACK, 0, true);
+        gfx_fill_rect(cx + cw - 110, cy + 2, 22, 12, th->accent_dark);
+        gfx_text(cx + cw - 107, cy + 5, "Cp", COL_WHITE, 0, true);
+        gfx_fill_rect(cx + cw - 86, cy + 2, 22, 12, th->accent_dark);
+        gfx_text(cx + cw - 83, cy + 5, "Ps", COL_WHITE, 0, true);
+        gfx_fill_rect(cx + cw - 62, cy + 2, 28, 12, COL_GREEN);
+        gfx_text(cx + cw - 59, cy + 5, "Save", COL_BLACK, 0, true);
+        gfx_fill_rect(cx + cw - 32, cy + 2, 28, 12, COL_CYAN);
+        gfx_text(cx + cw - 29, cy + 5, "Run", COL_BLACK, 0, true);
         gfx_fill_rect(cx + 2, cy + 16, cw - 4, ch - 28, RGB565(16, 20, 28));
         int tx = cx + 5, ty = cy + 19;
         for (int i = 0; i < s_note_len; i++) {
@@ -625,6 +786,9 @@ void apps_draw(app_id_t id, int cx, int cy, int cw, int ch) {
             char lbl[16]; snprintf(lbl, sizeof(lbl), "IO%d: %s", s_gpio_pins[i], on ? "HI" : "LO");
             gfx_text(bx + 6, by + 5, lbl, on ? COL_BLACK : COL_WHITE, 0, true);
         }
+        char pbuf[24]; snprintf(pbuf, sizeof(pbuf), "PWM IO4: %d%% (5kHz)", s_pwm_duty);
+        gfx_fill_rect(cx + 6, cy + 82, cw - 12, 14, s_pwm_duty > 0 ? COL_CYAN : th->accent_dark);
+        gfx_text(cx + 12, cy + 85, pbuf, s_pwm_duty > 0 ? COL_BLACK : COL_WHITE, 0, true);
     } else if (id == APP_SKETCH) {
         static const uint16_t cols[5] = { COL_CYAN, COL_GREEN, COL_YELLOW, COL_RED, COL_WHITE };
         for (int i = 0; i < 5; i++) {
@@ -661,6 +825,9 @@ void apps_draw(app_id_t id, int cx, int cy, int cw, int ch) {
         bool pn = theme_pin_enabled();
         gfx_fill_rect(cx + 88, sy, 40, 15, pn ? COL_YELLOW : th->win_border);
         gfx_text(cx + 91, sy + 4, pn ? "PIN:1" : "PIN:0", pn ? COL_BLACK : COL_WHITE, 0, true);
+        static const char *wnames[3] = { "Wall: Grid", "Wall: Sunset", "Wall: Stars" };
+        gfx_fill_rect(cx + 4, sy + 18, cw - 8, 14, th->accent_dark);
+        gfx_text(cx + 12, sy + 21, wnames[theme_wallpaper() % 3], COL_WHITE, 0, true);
     } else if (id == APP_VMGFX) {
         uint16_t *vfb = vm_canvas();
         if (vfb) {
@@ -754,7 +921,10 @@ void apps_draw(app_id_t id, int cx, int cy, int cw, int ch) {
 }
 
 bool apps_click(app_id_t id, int cx, int cy, int cw, int ch, int mx, int my, bool right_btn) {
-    if (id >= APP_RGBLED) { apps_extra_click(id, cx, cy, cw, ch, mx, my); return false; }
+    if (id >= APP_RGBLED) {
+        if (apps_extra_click(id, cx, cy, cw, ch, mx, my) && s_open_cb) s_open_cb(APP_VMGFX);
+        return false;
+    }
     if (id == APP_FILES) {
         if (my >= cy + 2 && my < cy + 14) {
             int bi = (mx - (cx + 3)) / 32;
@@ -785,21 +955,31 @@ bool apps_click(app_id_t id, int cx, int cy, int cw, int ch, int mx, int my, boo
         if (idx >= 0 && idx < s_file_count) s_file_sel = idx;
     } else if (id == APP_NOTEPAD) {
         if (my >= cy + 2 && my < cy + 14) {
-            if (mx >= cx + cw - 82 && mx < cx + cw - 60) {
+            if (mx >= cx + cw - 110 && mx < cx + cw - 88) {
                 snprintf(s_clipboard, sizeof(s_clipboard), "%.127s", s_note_buf);
                 snprintf(s_note_status, sizeof(s_note_status), "Copied");
-            } else if (mx >= cx + cw - 58 && mx < cx + cw - 36) {
+            } else if (mx >= cx + cw - 86 && mx < cx + cw - 64) {
                 size_t cl = strlen(s_clipboard);
                 if (s_note_len + (int)cl < NOTE_MAX - 1) {
                     memcpy(s_note_buf + s_note_len, s_clipboard, cl);
                     s_note_len += (int)cl; s_note_buf[s_note_len] = '\0';
                 }
-            } else if (mx >= cx + cw - 34) {
+            } else if (mx >= cx + cw - 62 && mx < cx + cw - 34) {
                 if (fs_write(s_note_file, s_note_buf, (size_t)s_note_len)) {
                     snprintf(s_note_status, sizeof(s_note_status), "Saved %dB!", s_note_len);
                     apps_refresh_files();
                     vdisp_beep(780, 40);
                 }
+            } else if (mx >= cx + cw - 32) {
+                fs_write(s_note_file, s_note_buf, (size_t)s_note_len);
+                if (strstr(s_note_file, ".js")) {
+                    vm_pkg_close();
+                    if (js_load_file(s_note_file, NULL) && s_open_cb) s_open_cb(APP_VMGFX);
+                } else {
+                    js_close();
+                    if (vm_load_pkg(s_note_file, NULL) && s_open_cb) s_open_cb(APP_VMGFX);
+                }
+                vdisp_beep(880, 35);
             }
         }
     } else if (id == APP_WIFI) {
@@ -845,6 +1025,10 @@ bool apps_click(app_id_t id, int cx, int cy, int cw, int ch, int mx, int my, boo
                 vdisp_beep(s_gpio_out[i] ? 700 : 400, 25);
             }
         }
+        if (my >= cy + 82 && my < cy + 96) {
+            set_pwm_io4((s_pwm_duty + 25) % 125);
+            vdisp_beep(600 + s_pwm_duty * 4, 25);
+        }
     } else if (id == APP_SKETCH) {
         static const uint16_t cols[5] = { COL_CYAN, COL_GREEN, COL_YELLOW, COL_RED, COL_WHITE };
         if (my >= cy + 2 && my < cy + 12) {
@@ -874,6 +1058,9 @@ bool apps_click(app_id_t id, int cx, int cy, int cw, int ch, int mx, int my, boo
                 theme_toggle_pin(true);
                 vdisp_beep(760, 30);
             }
+        } else if (my >= cy + 104 && my < cy + 118) {
+            theme_cycle_wallpaper(true);
+            vdisp_beep(820, 30);
         }
     } else if (id == APP_BROWSER) {
         if (my >= cy + 2 && my < cy + 14 && mx >= cx + cw - 30) {
@@ -931,8 +1118,22 @@ bool apps_key(app_id_t id, uint8_t ch) {
     if (id >= APP_RGBLED) return apps_extra_key(id, ch);
     if (id == APP_TERMINAL) {
         if (ch == '\r' || ch == '\n') {
-            s_term_in[s_term_in_len] = '\0'; term_exec(s_term_in);
+            s_term_in[s_term_in_len] = '\0';
+            if (s_term_in[0]) {
+                snprintf(s_term_hist[s_term_hcnt & 7], 40, "%s", s_term_in);
+                s_term_hcnt++; s_term_hpos = s_term_hcnt;
+            }
+            term_exec(s_term_in);
             s_term_in_len = 0; s_term_in[0] = '\0'; return true;
+        } else if (ch == 0x11 && s_term_hpos > 0 && s_term_hpos > s_term_hcnt - 8) {
+            s_term_hpos--;
+            snprintf(s_term_in, sizeof(s_term_in), "%s", s_term_hist[s_term_hpos & 7]);
+            s_term_in_len = (int)strlen(s_term_in); return true;
+        } else if (ch == 0x12 && s_term_hpos < s_term_hcnt) {
+            s_term_hpos++;
+            if (s_term_hpos == s_term_hcnt) { s_term_in[0] = '\0'; s_term_in_len = 0; }
+            else { snprintf(s_term_in, sizeof(s_term_in), "%s", s_term_hist[s_term_hpos & 7]); s_term_in_len = (int)strlen(s_term_in); }
+            return true;
         } else if (ch == '\b' || ch == 127) {
             if (s_term_in_len > 0) { s_term_in[--s_term_in_len] = '\0'; return true; }
         } else if (ch >= 0x20 && ch <= 0x7E && s_term_in_len < (int)sizeof(s_term_in) - 1) {

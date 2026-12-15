@@ -15,13 +15,16 @@
 #define CMD_HTTP_REQ  0x03
 #define CMD_FILE_PULL 0x04
 #define CMD_WEB_GFX   0x05
+#define CMD_PCM_AUDIO 0x06
 
-// Worst-case RLE buffer for full 320x240 frame
+// Worst-case RLE buffer + previous-frame delta buffer in PSRAM
 static uint8_t *s_tx_buf = NULL;
+static uint16_t *s_prev_fb = NULL;
 static size_t s_tx_cap = 0;
 static uint32_t s_frames_sent = 0;
 static uint32_t s_bytes_sent = 0;
 static bool s_host_connected = false;
+static bool s_force_full = true;
 
 // Incoming packet state machine
 static uint8_t s_rx_pkt[9];
@@ -29,7 +32,7 @@ static int s_rx_pos = 0;
 
 bool vdisp_init(void) {
     usb_serial_jtag_driver_config_t cfg = {
-        .rx_buffer_size = 1024,
+        .rx_buffer_size = 8192,
         .tx_buffer_size = 4096,
     };
     if (usb_serial_jtag_driver_install(&cfg) != ESP_OK) {
@@ -41,6 +44,8 @@ bool vdisp_init(void) {
     if (!s_tx_buf) {
         s_tx_buf = heap_caps_malloc(s_tx_cap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
+    s_prev_fb = heap_caps_malloc(SCREEN_W * SCREEN_H * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_force_full = true;
     return s_tx_buf != NULL;
 }
 
@@ -65,45 +70,45 @@ static bool write_all(const uint8_t *data, size_t len) {
     return true;
 }
 
-static inline uint16_t rect_px(const uint16_t *fb, int x, int y, int w, int i) {
-    return fb[(y + (i / w)) * SCREEN_W + (x + (i % w))];
-}
-
+// Zero-division sequential PackBits-style RGB565 RLE over a 2D rect
 static size_t rle_encode_rect(int x, int y, int w, int h, uint8_t *out) {
     const uint16_t *fb = gfx_framebuffer();
+    const int skip = SCREEN_W - w;
+    const uint16_t *p = fb + y * SCREEN_W + x;
+    int col = 0, rem = w * h;
     size_t op = 0;
 
-    // Flatten rect pixels on the fly with PackBits-style RGB565 RLE
-    int total = w * h;
-    int idx = 0;
-
-    while (idx < total) {
-        uint16_t c0 = rect_px(fb, x, y, w, idx);
-        // Check for repeat run (>= 2 identical pixels)
-        int run = 1;
-        while (idx + run < total && run < 129 && rect_px(fb, x, y, w, idx + run) == c0) {
+    while (rem > 0) {
+        uint16_t c0 = *p;
+        const uint16_t *rp = p;
+        int rcol = col, run = 0;
+        while (run < rem && run < 129 && *rp == c0) {
             run++;
+            rp++;
+            if (++rcol == w) { rcol = 0; rp += skip; }
         }
         if (run >= 2) {
-            out[op++] = (uint8_t)(128 + (run - 2)); // 128..255 => 2..129 repeats
+            out[op++] = (uint8_t)(128 + (run - 2));
             out[op++] = (uint8_t)(c0 & 0xFF);
             out[op++] = (uint8_t)(c0 >> 8);
-            idx += run;
+            p = rp; col = rcol; rem -= run;
         } else {
-            // Literal run (up to 128 pixels)
             size_t hdr_pos = op++;
             int lit = 0;
-            while (idx + lit < total && lit < 128) {
-                uint16_t cur = rect_px(fb, x, y, w, idx + lit);
-                if (lit > 0 && idx + lit + 1 < total && rect_px(fb, x, y, w, idx + lit + 1) == cur) {
-                    break; // Stop before a repeat run
+            while (lit < rem && lit < 128) {
+                uint16_t cur = *p;
+                if (lit > 0 && rem - lit >= 2) {
+                    const uint16_t *np = p + 1 + ((col + 1 == w) ? skip : 0);
+                    if (*np == cur) break;
                 }
                 out[op++] = (uint8_t)(cur & 0xFF);
                 out[op++] = (uint8_t)(cur >> 8);
                 lit++;
+                p++;
+                if (++col == w) { col = 0; p += skip; }
             }
-            out[hdr_pos] = (uint8_t)(lit - 1); // 0..127 => 1..128 literals
-            idx += lit;
+            out[hdr_pos] = (uint8_t)(lit - 1);
+            rem -= lit;
         }
     }
     return op;
@@ -114,9 +119,35 @@ void vdisp_flush(void) {
     int cnt = gfx_dirty_count();
     if (cnt == 0) return;
 
+    const uint16_t *fb = gfx_framebuffer();
     for (int i = 0; i < cnt; i++) {
         int x, y, w, h;
         if (!gfx_get_dirty_at(i, &x, &y, &w, &h)) continue;
+
+        if (s_prev_fb && !s_force_full) {
+            int min_x = x + w, max_x = x - 1, min_y = y + h, max_y = y - 1;
+            for (int ry = y; ry < y + h; ry++) {
+                const uint16_t *crow = fb + ry * SCREEN_W + x;
+                uint16_t *prow = s_prev_fb + ry * SCREEN_W + x;
+                for (int rx = 0; rx < w; rx++) {
+                    if (crow[rx] != prow[rx]) {
+                        if (x + rx < min_x) min_x = x + rx;
+                        if (x + rx > max_x) max_x = x + rx;
+                        if (ry < min_y) min_y = ry;
+                        if (ry > max_y) max_y = ry;
+                    }
+                }
+            }
+            if (max_x < min_x || max_y < min_y) continue; // unchanged!
+            x = min_x; y = min_y; w = max_x - min_x + 1; h = max_y - min_y + 1;
+        }
+
+        if (s_prev_fb) {
+            for (int ry = y; ry < y + h; ry++) {
+                memcpy(s_prev_fb + ry * SCREEN_W + x, fb + ry * SCREEN_W + x, (size_t)w * sizeof(uint16_t));
+            }
+        }
+
         size_t rle_len = rle_encode_rect(x, y, w, h, s_tx_buf + 15);
         s_tx_buf[0] = PROTO_MAGIC_0;
         s_tx_buf[1] = PROTO_MAGIC_1;
@@ -141,6 +172,7 @@ void vdisp_flush(void) {
             s_bytes_sent += (uint32_t)(17 + rle_len);
         }
     }
+    s_force_full = false;
     gfx_clear_dirty();
 }
 
@@ -153,6 +185,21 @@ void vdisp_beep(uint16_t freq_hz, uint16_t dur_ms) {
         0x55, 0xAA
     };
     write_all(pkt, sizeof(pkt));
+}
+
+void vdisp_send_pcm(const int16_t *samples, uint16_t count, uint16_t sample_rate) {
+    if (!s_host_connected || !theme_sound_enabled() || !samples || count == 0) return;
+    if (count > 512) count = 512;
+    uint16_t byte_len = (uint16_t)(count * 2);
+    uint8_t hdr[7] = {
+        PROTO_MAGIC_0, PROTO_MAGIC_1, CMD_PCM_AUDIO,
+        (uint8_t)(sample_rate & 0xFF), (uint8_t)(sample_rate >> 8),
+        (uint8_t)(byte_len & 0xFF), (uint8_t)(byte_len >> 8)
+    };
+    uint8_t ftr[2] = { 0x55, 0xAA };
+    write_all(hdr, sizeof(hdr));
+    write_all((const uint8_t *)samples, byte_len);
+    write_all(ftr, sizeof(ftr));
 }
 
 void vdisp_http_request(const char *url) {
@@ -249,6 +296,11 @@ bool vdisp_poll_input(input_event_t *evt) {
             continue;
         } else if (s_f_step == 9) {
             ((uint8_t *)s_web_img)[s_img_pos++] = b;
+            uint32_t rem = s_img_total - s_img_pos;
+            if (rem > 0) {
+                int got = usb_serial_jtag_read_bytes(((uint8_t *)s_web_img) + s_img_pos, rem > 4096 ? 4096 : rem, 0);
+                if (got > 0) s_img_pos += (uint32_t)got;
+            }
             if (s_img_pos >= s_img_total) {
                 s_f_step = 0; s_rx_pos = 0;
                 evt->type = INPUT_WEB_IMG;
@@ -368,6 +420,7 @@ bool vdisp_poll_input(input_event_t *evt) {
                 evt->b = (int16_t)(s_rx_pkt[5] | (s_rx_pkt[6] << 8));
                 evt->c = (uint16_t)(s_rx_pkt[7] | (s_rx_pkt[8] << 8));
                 s_host_connected = true;
+                if (evt->type == INPUT_REFRESH) s_force_full = true;
                 return true;
             }
         }

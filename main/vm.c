@@ -1,4 +1,5 @@
 #include "vm.h"
+#include "esp_attr.h"
 #include "gfx.h"
 #include "font.h"
 #include "fs.h"
@@ -20,7 +21,7 @@ static uint16_t *s_vm_fb = NULL;
 static bool s_vm_used_gfx = false;
 
 // Active .s3app package state
-static char s_pkg_src[1024];
+EXT_RAM_BSS_ATTR static char s_pkg_src[1024];
 static char s_pkg_title[24] = "AppPkg";
 static bool s_pkg_running = false;
 static uint64_t s_pkg_last_ms = 0;

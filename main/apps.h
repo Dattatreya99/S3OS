@@ -29,7 +29,15 @@ typedef enum {
     APP_MUSIC    = 23,
     APP_BMP      = 24,
     APP_SENSORS  = 25,
-    APP_COUNT    = 26,
+    APP_DOOM     = 26,
+    APP_ARCADE   = 27,
+    APP_RENDER3D = 28,
+    APP_MEDIA    = 29,
+    APP_SMARTHOME= 30,
+    APP_GPS      = 31,
+    APP_CHIP8    = 32,
+    APP_REWIND   = 33,
+    APP_COUNT    = 34,
 } app_id_t;
 
 typedef void (*app_open_fn)(app_id_t id);
@@ -41,6 +49,7 @@ float apps_get_soc_temp(void);
 void apps_refresh_files(void);
 void apps_on_http_data(void);
 void apps_on_web_img(void);
+void apps_on_close(app_id_t id);
 void apps_draw(app_id_t id, int cx, int cy, int cw, int ch);
 bool apps_click(app_id_t id, int cx, int cy, int cw, int ch, int mx, int my, bool right_btn);
 void apps_drag(app_id_t id, int cx, int cy, int mx, int my);

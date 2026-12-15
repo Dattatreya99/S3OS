@@ -2,8 +2,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define SCREEN_W 320
-#define SCREEN_H 240
+#define SCREEN_W 480
+#define SCREEN_H 320
 #define GFX_MAX_DIRTY 8
 
 #define RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
